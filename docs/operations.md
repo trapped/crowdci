@@ -81,7 +81,7 @@ For updates, pause the controller, wait for `busy` to be false on all agents, st
 
 ## Development
 
-`make setup` installs Blood 0.0.30, Gitleaks 8.30.1 and actionlint 1.7.12 under `.cache` using the release hashes in `scripts/tools.py`. It uses a dedicated Blood dependency and object cache under `~/.cache/crowdci/blood-0.0.30`. The project hooks require a GitHub no-reply address for public commits. Configure it from your [GitHub email settings](https://github.com/settings/emails) with `git config --local user.email ADDRESS`. Review a pre-existing `core.hooksPath` before setup.
+`make setup` installs Blood 0.0.30, Gitleaks 8.30.1 and actionlint 1.7.12 under `.cache` using the release hashes in `scripts/tools.py`. It uses a dedicated Blood dependency and object cache under `~/.cache/crowdci/blood-0.0.30`. The project hooks require a GitHub no-reply address for public commits. Configure it from your [GitHub email settings](https://github.com/settings/emails) with `git config --local user.email ADDRESS`. Review a pre-existing `core.hooksPath` before setup. PR checks use the submitted head commit and its complete ancestry. The protected branch requires that commit to be current with `main`. GitHub generates separate temporary merge metadata using account settings. Review your GitHub profile and email privacy before opening a pull request.
 
 - `make check` runs development checks and CLI tests on loopback with temporary state. No GitHub token or live Docker daemon is needed.
 - `make ci` from a committed checkout adds the Git history audit, guarded tests, optimized binary and archive. Public CI additionally smoke-tests the Linux container image. Only the exact binary and upstream notices enter release archives.

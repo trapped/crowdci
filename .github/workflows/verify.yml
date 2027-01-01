@@ -27,6 +27,9 @@ jobs:
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
+          # GitHub attributes temporary PR test merges to a profile address.
+          # Verify the contributor's exact commit and its complete history.
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
           fetch-depth: 0
       - run: make setup

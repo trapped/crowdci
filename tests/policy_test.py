@@ -16,6 +16,8 @@ class PolicyTests(unittest.TestCase):
             ("ubuntu-24.04", "self-hosted"),
             ("contents: read", "contents: write"),
             ("persist-credentials: false", "persist-credentials: true"),
+            ("github.event.pull_request.head.sha", "github.event.pull_request.base.sha"),
+            ("fetch-depth: 0", "fetch-depth: 1"),
             ("actions/checkout@", "actions/checkout@v"),
             ("make ci", "make build"),
             ("pull_request:", "pull_request_target:"),

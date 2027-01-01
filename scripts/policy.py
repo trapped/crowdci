@@ -64,6 +64,7 @@ def check_workflow(text):
     for key, allowed in {
         "runs-on": ["${{ matrix.os }}", "ubuntu-24.04"],
         "os": ["ubuntu-24.04", "ubuntu-24.04-arm", "macos-15"],
+        "ref": ["${{ github.event.pull_request.head.sha || github.sha }}"],
         "persist-credentials": ["false"], "fetch-depth": ["0"], "needs": ["[verify]"]
     }.items():
         values = re.findall(r"^ +(?:- )?" + key + r": +(.+)$", text, re.M)
