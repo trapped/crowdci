@@ -1,0 +1,34 @@
+namespace crowdci
+
+/// A snapshot is useful after a crash. It is not proof of liveness. Require
+/// the service to hold its state lock and have made progress within budget.
+pub fn health(cfg: Config) needs { std.sys.Fs, std.sys.Clock } fails { Problem } {
+    let dir = cfg.state()
+    check_dir(dir)?
+    let fd = std.sys.Fs.open("$dir/lock", .ReadNonBlockNoFollow) ?? fail problem("missing service lock")
+    defer { std.sys.Fs.close(move fd) ?? () }
+    match (try std.sys.Fs.lock(fd, .ExclusiveNonBlocking)) {
+        .Err(e) if e.kind == .WouldBlock => ()
+        _ => fail problem("service lock is not held")
+    }
+    let at = now()
+    match cfg {
+        .Agent(c) => {
+            let a = load<AgentStatus>("$dir/status.json")?
+            let limit: u64 = match a.operation {
+                "running" => c.timeout_minutes * 60 + 90
+                "preparing" => 1260
+                "recovering" => 360
+                "polling" | "idle" => 90
+                _ => fail problem("agent is stopped or retrying")
+            }
+            ensure(fresh(a.at, at, limit), "agent status is stale")?
+        }
+        .Controller(c) => {
+            let view_data = load<FleetView>("$dir/status.json")?
+            ensure(fresh(view_data.at, at, 60), "controller status is stale")?
+            ensure(view_data.sources == c.repositories.len() && view_data.sources == view_data.fresh_sources,
+                "repository scans are incomplete or stale")?
+        }
+    }
+}

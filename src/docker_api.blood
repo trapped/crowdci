@@ -1,0 +1,156 @@
+namespace crowdci
+
+/// Only a local Unix socket is supported. No child CLI, context inheritance,
+/// shell expansion or JIT material in process arguments.
+pub service Daemon {
+    fn call(method: str, path: str, body: str, timeout_s: u64) -> http.Reply fails { Problem }
+}
+
+pub layer Daemon.Local(move socket: str): Daemon needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    fn call(method: str, path: str, body: str, timeout_s: u64) -> http.Reply fails { Problem } {
+        docker_request(socket, method, timeout_s, path, body)?
+    }
+}
+
+priv fn wait_io(mut poller: std.sys.Poller, until: u64)
+    needs { std.sys.Poll, std.sys.Clock } fails { Problem } {
+    let events = Vec.new<std.sys.PollEvent>()
+    loop {
+        let t = std.sys.Clock.now()
+        ensure(t < until, "Docker socket timed out")?
+        let n = std.sys.Poll.wait(mut poller, mut events, .Some(until - t)) ?? fail problem("Docker readiness check failed")
+        if n > 0 { return }
+        continue
+    }
+}
+
+priv fn docker_request(socket: str, method: str, timeout_s: u64, path: str, body: str) -> http.Reply
+    needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Problem } {
+    let fd = std.sys.Unix.connect(socket) ?? fail problem("cannot connect to Docker socket")
+    defer { std.sys.Net.close(move fd) ?? () }
+    std.sys.Net.set_nonblocking(fd, true) ?? fail problem("cannot configure Docker socket")
+    let queue = std.sys.Poll.open() ?? fail problem("cannot create Docker readiness queue")
+    defer { std.sys.Poll.close(mut queue) ?? () }
+    let token = std.sys.Token { raw: 1 }
+    std.sys.Poll.register_fd(mut queue, fd.borrow(), token, .of(.Writable)) ?? fail problem("cannot monitor Docker socket")
+    let until = std.sys.Clock.now() + timeout_s * 1000000000
+    let tx = std.bytes.Bytes.new()
+    tx.push_str("$method /v1.47$path HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\n\r\n")
+    tx.push_str(body)
+    let offset: u64 = 0
+    while offset < tx.len() {
+        wait_io(mut queue, until)?
+        match (try std.sys.Net.send_from(fd, tx, offset)) {
+            .Ok(n) if n > 0 => offset += n
+            .Err(e) if e.kind == .WouldBlock => continue
+            _ => fail problem("Docker request failed")
+        }
+    }
+    std.sys.Poll.modify_fd(mut queue, fd.borrow(), token, .of(.Readable)) ?? fail problem("cannot monitor Docker reply")
+    let rx = std.bytes.Bytes.new()
+    loop {
+        wait_io(mut queue, until)?
+        match (try std.sys.Net.recv_upto(fd, mut rx, 65536)) {
+            .Ok(0) => break
+            .Ok(_) => ensure(rx.len() <= 16 * 1024 * 1024, "Docker reply too large")?
+            .Err(e) if e.kind == .WouldBlock => continue
+            _ => fail problem("cannot read Docker reply")
+        }
+        continue
+    }
+    http.parse_reply_bounded(rx, false, 16 * 1024 * 1024) ?? fail problem("invalid Docker reply")
+}
+
+pub fn docker(method: str, path: str, body: str = "", allow_missing: bool = false, timeout_s: u64 = 30)
+    -> http.Reply needs { Daemon } fails { Problem } {
+    let reply = Daemon.call(method, path, body, timeout_s)?
+    ensure(reply.status >= 200 && reply.status < 300 || (allow_missing && reply.status == 404),
+        "Docker returned HTTP ${reply.status}")?
+    reply
+}
+
+pub fn unpack<T: std.Json>(r: http.Reply) -> T fails { Problem } {
+    std.json.decode_bytes<T>(r.body) ?? fail problem("invalid Docker JSON response")
+}
+
+@derive(std.Json)
+pub struct DockerInfo {
+    @std.Json(rename: "ID") id: str
+    @std.Json(rename: "OSType") os: str
+    @std.Json(rename: "Architecture") arch: str
+    @std.Json(rename: "NCPU") cpus: u64
+    @std.Json(rename: "MemTotal") memory: u64
+    @std.Json(rename: "Runtimes") runtimes: Map<str, std.json.Value> = Map.new<str, std.json.Value>()
+}
+
+pub fn DockerInfo.engine(info: DockerInfo) -> Engine fails { Problem } {
+    ensure(info.os == "linux" && valid_name(info.id), "expected a local Linux Docker daemon with a stable identity")?
+    let platform: Platform = match info.arch {
+        "aarch64" | "arm64" => .Arm64
+        "amd64" | "x86_64" => .Amd64
+        _ => fail problem("Docker must target Linux ARM64 or AMD64")
+    }
+    let data = std.bytes.Bytes.new()
+    data.push_str(info.id)
+    Engine { id: std.enc.hex_32(std.crypto.sha256(data.view_of())), platform }
+}
+
+pub fn docker_info() -> DockerInfo needs { Daemon } fails { Problem } {
+    unpack<DockerInfo>(docker("GET", "/info")?)?
+}
+
+pub fn docker_offer(instance: str, minutes: u64, config: DockerConfig, info: DockerInfo, hw: Hardware, availability: Availability)
+    -> Offer fails { Problem } {
+    let engine = info.engine()?
+    let count: u64 = 0
+    if config.nvidia {
+        ensure(hw.platform == engine.platform && info.runtimes.contains("nvidia") && hw.graphics.nvidia > 0,
+            "NVIDIA opt-in requires local Linux devices and the Docker NVIDIA runtime")?
+        count = hw.graphics.nvidia
+    }
+    let offer = Offer {
+        instance: instance.clone(), timeout_minutes: minutes
+        engine
+        hardware: hw.clone()
+        capacity: .Docker {
+            cpus: info.cpus, memory_mb: info.memory / 1048576, runner: config.runner,
+            builder: config.builder, nvidia: count
+        }
+        availability
+    }
+    ensure(offer.valid(), "invalid hardware report or combined worker limits exceed Docker capacity")?
+    offer
+}
+
+// Multi-platform manifest digests, including both Linux architectures.
+pub const RUNNER_REPO: str = "ghcr.io/actions/actions-runner"
+pub const RUNNER_SHA: str = "c42d2486c3e48af611257202bf1616cceaa916d5b56d5a1c84a5a138d206e84f"
+pub const BUILDER_REPO: str = "docker.io/library/docker"
+pub const BUILDER_SHA: str = "2e5afaf0dca61bfd7da2939d4d446772b9fdcd2f9da0d18a4613d4a454dfb30c"
+
+pub fn image_ref(builder: bool) -> str {
+    if builder { "$BUILDER_REPO@sha256:$BUILDER_SHA" } else { "$RUNNER_REPO@sha256:$RUNNER_SHA" }
+}
+
+@derive(std.Json)
+priv struct ImageInfo {
+    @std.Json(rename: "Os") os: str
+    @std.Json(rename: "Architecture") arch: str
+}
+
+pub fn prepare_image(builder: bool, platform: Platform) needs { Daemon } fails { Problem } {
+    let ref = image_ref(builder)
+    let path = "/images/$ref/json"
+    let r = docker("GET", path, "", true)?
+    if r.status == 404 {
+        let repo = if builder { BUILDER_REPO } else { RUNNER_REPO }
+        let hash = if builder { BUILDER_SHA } else { RUNNER_SHA }
+        let url = "/images/create?fromImage=$repo&tag=sha256:$hash&platform=${platform.spec()}"
+        // The progress stream can end with an error after a 200. Always
+        // verify the exact digest is present after the pull.
+        let _ = docker("POST", url, "", false, 600)?
+        r = docker("GET", path)?
+    }
+    let image = unpack<ImageInfo>(r)?
+    ensure("${image.os}/${image.arch}" == platform.spec(), "worker image has the wrong architecture")?
+}

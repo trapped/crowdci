@@ -1,0 +1,270 @@
+namespace crowdci
+
+/// One authority serializes grants. GitHub discovery runs on a separate task;
+/// the epoch fences poll results that overlap a grant or completion.
+pub struct Controller {
+    cfg: ControllerConfig
+    api: GitHub
+    keys: Vec<std.Redacted<str>>
+    seen: Vec<Seen>
+    journal: Journal
+    last_status: u64 = 0
+    poisoned: bool = false
+}
+
+pub fn controller(cfg: ControllerConfig) -> Controller needs { std.sys.Fs } fails { Problem } {
+    cfg.validate()?
+    let token = read_secret(cfg.github_token_file, true)?
+    let keys = agent_keys(cfg, token)?
+    let path = "${cfg.state}/fleet.json"
+    let journal = if exists(path)? {
+        load<Journal>(path)?
+    } else {
+        Journal { version: 1, reservations: [] }
+    }
+    journal.validate(cfg)?
+    journal.completed = journal.completed.filter({ done => cfg.agents.any({ node => node.id == done.agent }) })
+    save(path, journal)?
+    Controller {
+        cfg: cfg.clone(), api: GitHub { token }, keys, journal,
+        seen: Vec.filled<Seen>(cfg.agents.len(), Seen {})
+    }
+}
+
+pub fn identity(keys: Vec<std.Redacted<str>>, token: str) -> Option<u64> {
+    let found: Option<u64> = .None
+    if token.len() != 64 { return .None }
+    for i in 0..keys.len() {
+        if keys[i].eq_str(token) { found = .Some(i) }
+    }
+    found
+}
+
+priv fn persist(mut ctl: Controller) needs { std.sys.Fs } fails { Problem } {
+    // A failed post-rename sync is ambiguous. Stop this process and recover
+    // under the lock from the actual journal. No further work may be issued.
+    ctl.poisoned = true
+    ctl.journal.validate(ctl.cfg)?
+    save("${ctl.cfg.state}/fleet.json", ctl.journal)?
+    ctl.poisoned = false
+    ctl.last_status = 0
+}
+
+pub fn claim(mut ctl: Controller, index: u64, offer: Offer)
+    -> Decision needs { std.sys.Fs, std.sys.Clock, std.sys.Random, http.Client, QueueFeed } fails { Problem } {
+    ensure(!ctl.poisoned && offer.valid(), "invalid offer or degraded journal")?
+    let id = ctl.cfg.agents[index].id.clone()
+    let at = now()
+    ctl.seen[index].offer = .Some(offer.clone())
+    ctl.seen[index].at = at
+    if ctl.journal.by_agent(id) is .Some(r) {
+        ensure(r.instance == offer.instance && r.ticket.engine == offer.engine,
+            "restore the original installation and engine before recovering")?
+        return .Recover(r.ticket.clone())
+    }
+    if offer.availability != .Ready || paused(ctl.cfg.state)? { return .Wait }
+    let queues = QueueFeed.snapshot()
+    let .Some(job) = choose(ctl.cfg, ctl.seen, ctl.journal, queues, index, at) else { return .Wait }
+    let ticket = Ticket {
+        id: random_hex(16)?, engine: offer.engine.clone(), pool: job.pool.clone(),
+        deadline: at + ctl.cfg.timeout_minutes * 60
+    }
+    let reservation = Reservation {
+        instance: offer.instance.clone(), agent: id, repo: job.repo.clone(), job: job.job, ticket: ticket.clone(), registration: .Creating
+    }
+    QueueFeed.fence(job.repo, 0)
+    ctl.journal.reservations.push(reservation.clone())
+    persist(mut ctl)?
+    let (runner_id, jit) = register(ctl.api, reservation, job.pool)?
+    let pos = ctl.journal.reservations.len() - 1
+    ctl.journal.reservations[pos].registration = .Issued(runner_id)
+    ctl.seen[index].last_grant = at
+    persist(mut ctl)?
+    .Start { ticket, jit }
+}
+
+pub fn finish(mut ctl: Controller, index: u64, receipt: Receipt)
+    needs { std.sys.Fs, http.Client, QueueFeed } fails { Problem } {
+    ensure(!ctl.poisoned && valid_id(receipt.id), "invalid receipt or degraded journal")?
+    let id = ctl.cfg.agents[index].id.clone()
+    let .Some(r) = ctl.journal.by_agent(id) else {
+        // Only a known duplicate is an idempotent success. A changed
+        // controller or credential must never clear another pending receipt.
+        ensure(ctl.journal.completed.any({ done => done.agent == id && done.receipt == receipt }),
+            "missing matching lease or previous completion")?
+        return
+    }
+    ensure(r.ticket.id == receipt.id && r.ticket.engine == receipt.engine, "lease mismatch")?
+    unregister(ctl.api, r)?
+    QueueFeed.fence(r.repo, r.job)
+    ctl.journal.reservations = ctl.journal.reservations.filter({ entry => entry.agent != id })
+    ctl.journal.completed = ctl.journal.completed.filter({ done => done.agent != id })
+    ctl.journal.completed.push(Completion { agent: id, receipt: receipt.clone() })
+    ctl.seen[index].offer = .None
+    persist(mut ctl)?
+}
+
+@derive(std.Json)
+priv struct AgentView {
+    id: str
+    last_seen: u64
+    last_grant: u64
+    offer: Option<Offer>
+    pools: Vec<MatchReport>
+    busy: bool
+    recently_polled: bool
+    deadline: Option<u64>
+    overdue: bool
+}
+
+@derive(std.Json)
+priv struct FleetView {
+    at: u64
+    paused: bool
+    queued: u64
+    sources: u64
+    fresh_sources: u64
+    blocked_pools: Vec<str> = []
+    agents: Vec<AgentView>
+}
+
+priv fn publish_status(mut ctl: Controller) needs { std.sys.Fs, std.sys.Clock, QueueFeed } fails { Problem } {
+    let at = now()
+    if fresh(ctl.last_status, at, 4) { return }
+    let view_data = FleetView {
+        at, paused: paused(ctl.cfg.state)?, queued: 0, sources: ctl.cfg.repositories.len(),
+        fresh_sources: 0, agents: []
+    }
+    for q in QueueFeed.snapshot() {
+        if fresh(q.at, at, 2 * ctl.cfg.poll_seconds) {
+            view_data.fresh_sources += 1
+            for label in q.blocked {
+                if !view_data.blocked_pools.contains(label) { view_data.blocked_pools.push(label.clone()) }
+            }
+            view_data.queued += q.jobs.len()
+        }
+    }
+    for i in 0..ctl.seen.len() {
+        let s = ctl.seen[i]
+        let name = ctl.cfg.agents[i].id.clone()
+        let deadline: Option<u64> = match ctl.journal.by_agent(name) {
+            .Some(r) => .Some(r.ticket.deadline)
+            .None => .None
+        }
+        let overdue = deadline is .Some(end) && end <= at
+        view_data.agents.push(AgentView {
+            id: name, last_seen: s.at, last_grant: s.last_grant, offer: s.offer.clone(),
+            pools: match s.offer {
+                .Some(o) => reports(ctl.cfg, i, o)
+                .None => []
+            },
+            busy: deadline.is_some(), recently_polled: fresh(s.at, at, 30), deadline, overdue
+        })
+    }
+    std.sys.Fs.write_atomic("${ctl.cfg.state}/status.json", std.json.encode(view_data)) ?? fail problem("cannot write controller status")
+    ctl.last_status = at
+}
+
+priv fn serve_request(mut ctl: Controller, req: http.Request) -> http.Response
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, http.Client, QueueFeed } fails { Problem } {
+    if ctl.poisoned { return http.Response.status(503) }
+    if req.route_id() == 0 { return http.Response.status(204) }
+    let token = req.bearer() ?? return http.Response.status(401)
+    let .Some(index) = identity(ctl.keys, token) else { return http.Response.status(401) }
+    match req.route_id() {
+        1 => {
+            let offer = req.json<Offer>() ?? return http.Response.status(400)
+            if !offer.valid() { return http.Response.status(400) }
+            let decision = claim(mut ctl, index, offer)?
+            http.Response.json(200, decision)
+        }
+        2 => {
+            let receipt = req.json<Receipt>() ?? return http.Response.status(400)
+            if !valid_id(receipt.id) { return http.Response.status(400) }
+            if ctl.journal.by_agent(ctl.cfg.agents[index].id) is .Some(r) {
+                if r.ticket.id != receipt.id || r.ticket.engine != receipt.engine { return http.Response.status(409) }
+            }
+            finish(mut ctl, index, receipt)?
+            http.Response.status(204)
+        }
+        3 => {
+            let offer = req.json<Offer>() ?? return http.Response.status(400)
+            if !offer.valid() { return http.Response.status(400) }
+            http.Response.json(200, reports(ctl.cfg, index, offer))
+        }
+        4 => http.Response.status(204)
+        _ => http.Response.status(404)
+    }
+}
+
+priv service ControllerTick {
+    fn tick() -> http.TickAction
+}
+
+priv fn controller_store(move initial: Controller) -> std.sync.Shared<std.sync.Mutex<Controller>> {
+    std.sync.Shared.new_mutex<Controller>(move initial)
+}
+
+priv layer Control(move initial: Controller): http.App, ControllerTick needs {
+    std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio, http.Client, QueueFeed
+} {
+    let store: std.sync.Shared<std.sync.Mutex<Controller>> = controller_store(move initial)
+
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/healthz", 0)?
+        b.add(.Post, "/v1/poll", 1, http.RoutePolicy { max_body: .Some(4096) })?
+        b.add(.Post, "/v1/complete", 2, http.RoutePolicy { max_body: .Some(1024) })?
+        b.add(.Post, "/v1/check", 3, http.RoutePolicy { max_body: .Some(4096) })?
+        b.add(.Get, "/v1/check", 4)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(res) { return res }
+        let reply = std.sync.Shared.with_mutex(store, { mut ctl =>
+            match (try serve_request(mut ctl, req)) {
+                .Ok(res) => res
+                .Err(e) => {
+                    std.sys.Stdio.eprintln("controller: ${e.message}")
+                    http.Response.status(503)
+                }
+            }
+        })
+        reply.with_header("Cache-Control", "no-store")
+    }
+
+    fn tick() -> http.TickAction {
+        std.sync.Shared.with_mutex(store, { mut ctl =>
+            if ctl.poisoned { return http.TickAction.Stop }
+            if (try publish_status(mut ctl)) is .Err(e) { std.sys.Stdio.eprintln("controller: ${e.message}") }
+            http.TickAction.Continue
+        })
+    }
+}
+
+pub fn serve(cfg: ControllerConfig) needs {
+    std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs,
+    std.sys.Signals, std.sys.Stdio, std.tasks.Tasks, http.Client
+} fails { Problem } {
+    let fd = own_state(cfg.state)?
+    defer { std.sys.Fs.close(move fd) ?? () }
+    let ctl = controller(cfg)?
+    let api = ctl.api.clone()
+    let address = if cfg.behind_proxy { http.ANY_ADDR } else { http.LOOPBACK }
+    let listener = http.listen_on(address, cfg.port) ?? fail problem("cannot bind controller port")
+    defer std.sys.Net.close_quiet(move listener)
+    let signals = std.sys.Signals.open([.Int, .Term]) ?? fail problem("cannot watch service signals")
+    defer { signals.close() ?? () }
+    let options = http.ServeOptions {
+        max_conns: 64, tick_ms: .Some(1000), drain_ms: 5000,
+        config: http.Config { max_body: 4096, max_head: 8192, idle_ms: 10000 }
+    }
+    provide { Feed(cfg.repositories.clone()), Control(move ctl) } {
+        std.sys.Stdio.eprintln("controller listening on port ${cfg.port}")
+        scope {
+            let task = fork { discover(cfg, api) }
+            let outcome: Option<()> = try http.serve_on_signals(listener, signals, options, { _ => ControllerTick.tick() })
+            std.tasks.Task.cancel(move task)
+            ensure(outcome.is_some(), "controller server failed")?
+        }
+    }
+}

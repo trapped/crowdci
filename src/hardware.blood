@@ -1,0 +1,289 @@
+namespace crowdci
+
+/// Inventory deliberately omits hostnames, volume paths, serials and process
+/// names. Capacity describes what jobs can use, which may be a much smaller VM.
+@derive(Copy, Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Graphics {
+    metal: u64 = 0
+    metal_working_set_mb: u64 = 0
+    nvidia: u64 = 0
+    amd: u64 = 0
+    other: u64 = 0
+}
+
+pub fn Graphics.enough(g: Graphics, r: Requirements) -> bool {
+    if g.metal > 64 || g.nvidia > 64 || g.amd > 64 || g.other > 64 { return false }
+    let count = match r.accelerator {
+        .None => return r.gpu_count == 0
+        .Metal => g.metal
+        .Nvidia => g.nvidia
+        .Amd => g.amd
+        .Gpu => g.metal + g.nvidia + g.amd + g.other
+    }
+    count >= std.num.max(1u64, r.gpu_count) && g.metal_working_set_mb >= r.metal_working_set_mb
+}
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Hardware {
+    platform: Platform
+    logical_cpus: u64
+    load_percent: u64
+    memory_mb: u64
+    available_mb: u64
+    disk_total_mb: u64
+    disk_free_mb: u64
+    graphics: Graphics
+}
+
+@derive(Copy, Eq, std.Json)
+@std.Json(tag: "type", rename_all: "lowercase", deny_unknown_fields)
+pub enum Capacity {
+    Native
+    Docker {
+        cpus: u64
+        memory_mb: u64
+        runner: Budget
+        builder: Option<Budget>
+        nvidia: u64
+    }
+}
+
+pub fn Offer.valid(o: Offer) -> bool {
+    let h = o.hardware
+    if o.timeout_minutes < 1 || o.timeout_minutes > 180 || h.disk_total_mb == 0 { return false }
+    if h.graphics.metal == 0 && h.graphics.metal_working_set_mb != 0 { return false }
+    if !valid_id(o.instance) || !valid_name(o.engine.id) || h.logical_cpus < 1 || h.logical_cpus > 4096 ||
+        h.memory_mb < 1 || h.available_mb > h.memory_mb || h.disk_free_mb > h.disk_total_mb ||
+        !h.graphics.enough(Requirements {}) { return false }
+    if h.platform == .MacArm64 {
+        if h.graphics.amd != 0 || h.graphics.nvidia != 0 { return false }
+    } else if h.graphics.metal != 0 { return false }
+    match o.capacity {
+        .Native => h.platform == o.engine.platform
+        .Docker { cpus, memory_mb, runner, builder, nvidia } => {
+            if o.engine.platform == .MacArm64 || cpus == 0 || cpus > 4096 || nvidia > h.graphics.nvidia { return false }
+            if (try runner.validate()).is_err() { return false }
+            let m = runner.memory_mb
+            let cpu = runner.cpu_millis
+            if builder is .Some(b) {
+                if (try b.validate()).is_err() { return false }
+                m += b.memory_mb
+                cpu += b.cpu_millis
+            }
+            m <= memory_mb && cpu <= cpus * 1000
+        }
+    }
+}
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum Fit {
+    Compatible, PlatformMismatch, ExecutorMismatch, TimeoutTooShort, BuilderDisabled,
+    CpuLimit, MemoryLimit, LowMemory, LowDisk, DiskTooSmall, AcceleratorMissing
+}
+
+pub fn Offer.fit(o: Offer, pool: Pool, minutes: u64) -> Fit {
+    let h = o.hardware
+    let r = pool.requires_hw
+    if minutes > o.timeout_minutes { return .TimeoutTooShort }
+    if o.engine.platform != pool.platform { return .PlatformMismatch }
+    if h.disk_total_mb < r.disk_mb { return .DiskTooSmall }
+    if h.memory_mb < r.memory_mb { return .MemoryLimit }
+    match o.capacity {
+        .Native => {
+            if pool.mode != .Native || h.platform != pool.platform { return .ExecutorMismatch }
+            if h.logical_cpus > 4096 || h.logical_cpus * 1000 < r.cpu_millis { return .CpuLimit }
+            if !h.graphics.enough(r) { return .AcceleratorMissing }
+        }
+        .Docker { runner, builder, nvidia, .. } => {
+            if pool.mode == .Native { return .ExecutorMismatch }
+            if pool.mode == .Docker && builder.is_none() { return .BuilderDisabled }
+            if runner.cpu_millis < r.cpu_millis { return .CpuLimit }
+            if runner.memory_mb < r.memory_mb { return .MemoryLimit }
+            let graphics = Graphics { nvidia }
+            if !graphics.enough(r) { return .AcceleratorMissing }
+        }
+    }
+    if h.disk_free_mb < r.disk_mb { return .LowDisk }
+    if h.available_mb < r.memory_mb { return .LowMemory }
+    .Compatible
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct MatchReport {
+    label: str
+    fit: Fit
+}
+
+pub fn reports(cfg: ControllerConfig, index: u64, offer: Offer) -> Vec<MatchReport> {
+    let results = Vec.new<MatchReport>()
+    let enabled = cfg.agents[index].pools
+    for p in cfg.pools {
+        if enabled.any({ label => lower(label) == lower(p.label) }) {
+            results.push(MatchReport { label: p.label.clone(), fit: offer.fit(p, cfg.timeout_minutes) })
+        }
+    }
+    results
+}
+
+pub fn availability(a: AgentConfig, h: Hardware) -> Availability needs { std.sys.Fs, Mac } fails { Problem } {
+    if paused(a.state)? { return .Paused }
+    if input_busy(a.input_idle_seconds)? { return .ActiveUser }
+    if h.disk_free_mb < a.min_disk_mb { return .LowDisk }
+    if h.available_mb < a.min_free_mb { return .LowMemory }
+    if h.load_percent > a.max_load_percent { return .Loaded }
+    .Ready
+}
+
+// Both ABIs use LP64 for block size, but Darwin has 32-bit block counts.
+// Both supported architectures are little-endian. Reserve space for
+// platform-specific tail fields and let the kernel fill the aligned buffer.
+@repr(C)
+pub struct Vfs { words: [u64; 32] }
+
+pub extern service Posix {
+    fn disk(fd: i32, mut info: Vfs) -> i32 = "fstatvfs"
+    fn uid() -> u32 = "geteuid"
+    @target(os: "linux") fn linux_mask(mask: u32) -> u32 = "umask"
+    @target(os: "macos") fn mac_mask(mask: u16) -> u16 = "umask"
+}
+
+@derive(Copy)
+@repr(transparent)
+pub struct MetalDevice { priv raw: u64 }
+
+@target(os: "macos")
+pub extern service Mac {
+    fn sysctl(name: std.ffi.CStr, mut out: u64, mut len: u64, newp: u64, newlen: u64) -> i32 = "sysctlbyname"
+    fn default_device() -> Option<MetalDevice> = "MTLCreateSystemDefaultDevice"
+    fn release(device: MetalDevice) = "objc_release"
+    @objc("recommendedMaxWorkingSetSize") fn recommended_bytes(device: MetalDevice) -> u64
+    fn input_age(source: i32, event: u32) -> f64 = "CGEventSourceSecondsSinceLastEventType"
+}
+
+pub fn private_mask() needs { Posix } {
+    if std.os.target() == .MacOs { let _ = Posix.mac_mask(0o077) }
+    if std.os.target() == .Linux { let _ = Posix.linux_mask(0o077) }
+}
+
+pub fn input_busy(seconds: u64) -> bool needs { Mac } fails { Problem } {
+    if seconds == 0 { return false }
+    ensure(std.os.target() == .MacOs, "input_idle_seconds requires macOS")?
+    if std.os.target() == .MacOs {
+        let age = Mac.input_age(0, 0xffffffffu32)
+        return !(age >= seconds.to_f64())
+    }
+    true
+}
+
+pub fn host_platform() -> Platform fails { Problem } {
+    match (std.os.target(), std.os.host_arch_raw()) {
+        (.MacOs, .Some(.Aarch64)) => .MacArm64
+        (.Linux, .Some(.Aarch64)) => .Arm64
+        (.Linux, .Some(.X86_64)) => .Amd64
+        _ => fail problem("unsupported operating system or architecture")
+    }
+}
+
+priv fn volume(path: str) -> (u64, u64) needs { std.sys.Fs, Posix } fails { Problem } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow) ?? fail problem("cannot open disk probe directory")
+    defer { std.sys.Fs.close(move fd) ?? () }
+    let stat = std.sys.Fs.stat_fd(fd) ?? fail problem("cannot inspect disk probe directory")
+    ensure(stat.kind == .Dir, "disk probe path must be a directory")?
+    let vfs = Vfs { words: [0u64; 32] }
+    ensure(Posix.disk(fd.borrow().raw_fd(), mut vfs) == 0, "cannot read filesystem capacity")?
+    let size = vfs.words[1]
+    let mac = std.os.target() == .MacOs
+    let blocks = if mac { vfs.words[2] & 0xffffffff } else { vfs.words[2] }
+    let free = if mac { vfs.words[3] & 0xffffffff } else { vfs.words[4] }
+    ensure(size > 0 && blocks > 0 && free <= blocks && size <= std.u64.MAX / blocks, "invalid filesystem capacity")?
+    (blocks * size / 1048576, free * size / 1048576)
+}
+
+priv fn reading(text: str, prefix: str) -> u64 fails { Problem } {
+    for line in text.lines() {
+        if !line.starts_with(prefix) { continue }
+        let fields = line[prefix.len()..line.len()].clone().trim().split(" ")
+        if fields.is_empty() { break }
+        let n = std.num.parse_u64(fields[0].replace(".", "")) ?? break
+        if n <= 1099511627776 { return n }
+        break
+    }
+    fail problem("missing operating system memory statistic")
+}
+
+priv fn memory() -> (u64, u64) needs { Mac, std.sys.Fs, std.sys.Process } fails { Problem } {
+    if std.os.target() == .MacOs {
+        let bytes: u64 = 0
+        let len: u64 = 8
+        ensure(Mac.sysctl(c"hw.memsize", mut bytes, mut len, 0, 0) == 0, "cannot read physical memory")?
+        let cmd = std.sys.command("/usr/bin/vm_stat")
+        cmd.env = .Some(["LC_ALL=C"])
+        cmd.timeout_ns = 2000000000
+        let stats = std.sys.Process.run(cmd) ?? fail problem("cannot read virtual memory statistics")
+        let page = reading(stats.stdout, "Mach Virtual Memory Statistics: (page size of ")?
+        ensure(page >= 4096 && page <= 65536, "unsupported memory page size")?
+        let available = reading(stats.stdout, "Pages free:")? + reading(stats.stdout, "Pages inactive:")?
+        return (bytes / 1048576, std.num.min(bytes, available * page) / 1048576)
+    }
+    let stats = std.sys.Fs.read_text("/proc/meminfo") ?? fail problem("cannot read /proc/meminfo")
+    (reading(stats, "MemTotal:")? / 1024, reading(stats, "MemAvailable:")? / 1024)
+}
+
+priv fn gpu_index(s: str, prefix: str) -> bool {
+    if !s.starts_with(prefix) || s.len() <= prefix.len() { return false }
+    for i in prefix.len()..s.len() {
+        if s.byte(i) < 48 || s.byte(i) > 57 { return false }
+    }
+    true
+}
+
+priv fn graphics() -> Graphics needs { Mac, std.sys.Fs } {
+    let g = Graphics {}
+    if std.os.target() == .MacOs {
+        if Mac.default_device() is .Some(device) {
+            g.metal = 1
+            g.metal_working_set_mb = Mac.recommended_bytes(device) / 1048576
+            Mac.release(device)
+        }
+        return g
+    }
+    // Count actual, exposed device nodes rather than PCI IDs for inaccessible GPUs.
+    let devices = std.sys.Fs.list("/dev") ?? []
+    for d in devices {
+        if gpu_index(d.name, "nvidia") { g.nvidia += 1 }
+    }
+    let dri = std.sys.Fs.list("/dev/dri") ?? []
+    for d in dri {
+        if !gpu_index(d.name, "renderD") { continue }
+        let id = std.sys.Fs.read_text("/sys/class/drm/${d.name}/device/vendor") ?? continue
+        match id.trim() {
+            "0x1002" => g.amd += 1
+            "0x10de" => ()
+            _ => g.other += 1
+        }
+    }
+    g
+}
+
+pub fn inventory(disk: str) -> Hardware
+    needs { std.os.Libc, Posix, Mac, std.sys.Fs, std.sys.Process } fails { Problem } {
+    let cpus = std.os.cpu_count()
+    let load_avg = std.perf.host_loadavg_1m() ?? fail problem("host load unavailable")
+    ensure(cpus > 0 && load_avg <= 1000000000.0, "invalid CPU information")?
+    let (total, free) = volume(disk)?
+    let (ram, available) = memory()?
+    Hardware {
+        platform: host_platform()?
+        logical_cpus: cpus
+        load_percent: (100.0 * load_avg / cpus.to_f64()).to_u64()
+        memory_mb: ram
+        available_mb: available
+        disk_total_mb: total
+        disk_free_mb: free
+        graphics: graphics()
+    }
+}

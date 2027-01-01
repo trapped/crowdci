@@ -1,0 +1,111 @@
+namespace crowdci
+
+fn lab_hardware() -> Hardware {
+    Hardware {
+        platform: .MacArm64, logical_cpus: 8, load_percent: 5, memory_mb: 16384, available_mb: 8192,
+        disk_total_mb: 100000, disk_free_mb: 50000, graphics: Graphics { metal: 1 }
+    }
+}
+
+fn lab_capacity() -> Capacity {
+    .Docker { cpus: 4, memory_mb: 4096, runner: Budget { cpu_millis: 1500, memory_mb: 2048 }, builder: .None, nvidia: 0 }
+}
+
+test "host Metal cannot leak into a VM and enforced budgets cap pool requirements" {
+    let offer = lab_offer("a")
+    assert offer.valid()
+    let p = lab_pool()
+    p.requires_hw.memory_mb = 2049
+    assert offer.fit(p, 35) != .Compatible
+    p.requires_hw = Requirements { cpu_millis: 1501 }
+    assert offer.fit(p, 35) != .Compatible
+    p.requires_hw = Requirements { disk_mb: 50001 }
+    assert offer.fit(p, 35) != .Compatible
+    p.requires_hw = Requirements { accelerator: .Metal }
+    assert offer.fit(p, 35) != .Compatible
+    assert (try p.requires_hw.validate(p.platform, p.mode)).is_err()
+    p.platform = .MacArm64
+    p.mode = .Native
+    assert offer.fit(p, 35) != .Compatible
+    offer.engine.platform = .MacArm64
+    offer.capacity = .Native
+    assert offer.valid() && offer.fit(p, 35) == .Compatible
+    assert p.matches(["macOS", "ARM64", "metal", "lab-plain"])
+    assert !p.matches(["Linux", "lab-plain"])
+    p.requires_hw.gpu_count = 2
+    assert offer.fit(p, 35) != .Compatible
+}
+
+test "NVIDIA requires exposed devices and a compatible container runtime" {
+    let o = lab_offer("a")
+    o.hardware.platform = .Arm64
+    o.hardware.graphics = Graphics { nvidia: 2 }
+    let p = lab_pool()
+    p.requires_hw = Requirements { accelerator: .Nvidia, gpu_count: 2 }
+    assert o.fit(p, 35) != .Compatible
+    o.capacity = .Docker { cpus: 2, memory_mb: 4096, runner: Budget { cpu_millis: 1000, memory_mb: 512 }, builder: .None, nvidia: 2 }
+    assert o.valid() && o.fit(p, 35) == .Compatible
+    p.mode = .Docker
+    assert o.fit(p, 35) != .Compatible
+}
+
+test "memory statistics and volume names are parsed conservatively" {
+    assert reading("MemTotal:  4096000 kB\nMemAvailable:  321 kB", "MemAvailable:")? == 321
+    assert reading("Pages free:  56576.", "Pages free:")? == 56576
+    assert (try reading("MemTotal:   ? kB", "MemTotal:")).is_err()
+    assert gpu_index("nvidia10", "nvidia")
+    assert !gpu_index("nvidiactl", "nvidia")
+}
+
+test "the same comparisons explain a refusal and prevent scheduling a short timeout" {
+    let c = lab_config()
+    let o = lab_offer("alpha")
+    o.timeout_minutes = 34
+    assert reports(c, 0, o)[0].fit == .TimeoutTooShort
+    let j = Journal { version: 1, reservations: [] }
+    let peers: Vec<Seen> = [Seen { at: 100, offer: .Some(o.clone()) }, lab_seen("beta")]
+    assert winner(c, peers, j, lab_pool(), 100) == .Some(1)
+    o.timeout_minutes = 35
+    let p = lab_pool()
+    p.mode = .Docker
+    assert o.fit(p, 35) == .BuilderDisabled
+    p.mode = .Native
+    assert o.fit(p, 35) == .ExecutorMismatch
+    p.platform = .MacArm64
+    assert o.fit(p, 35) == .PlatformMismatch
+    o.capacity = .Native
+    o.engine.platform = .MacArm64
+    p.requires_hw = Requirements { accelerator: .Metal, metal_working_set_mb: 4096 }
+    assert o.fit(p, 35) == .AcceleratorMissing
+    o.hardware.graphics.metal_working_set_mb = 4096
+    assert o.fit(p, 35) == .Compatible
+    p.requires_hw.memory_mb = 8193
+    assert o.fit(p, 35) == .LowMemory
+    p.requires_hw.memory_mb = 8192
+    p.requires_hw.disk_mb = 50001
+    assert o.fit(p, 35) == .LowDisk
+}
+
+test "malformed capacity, extra GPUs and contradictory hardware fail validation" {
+    let o = lab_offer("first")
+    o.hardware.available_mb = o.hardware.memory_mb + 1
+    assert !o.valid()
+    o = lab_offer("first")
+    o.hardware.disk_free_mb = o.hardware.disk_total_mb + 1
+    assert !o.valid()
+    o = lab_offer("first")
+    o.hardware.graphics.nvidia = 1
+    assert !o.valid()
+    o = lab_offer("first")
+    o.timeout_minutes = 0
+    assert !o.valid()
+    let invalid = Requirements { metal_working_set_mb: 1 }
+    assert (try invalid.validate(.MacArm64, .Native)).is_err()
+    o = lab_offer("first")
+    o.capacity = .Docker {
+        cpus: 2, memory_mb: 2048,
+        runner: Budget { cpu_millis: 1200, memory_mb: 1200 },
+        builder: .Some(Budget { cpu_millis: 1000, memory_mb: 1200 }), nvidia: 0
+    }
+    assert !o.valid()
+}

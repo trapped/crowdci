@@ -1,0 +1,119 @@
+namespace crowdci
+
+pub fn now() -> u64 needs { std.sys.Clock } {
+    let n = std.time.wall_ns()
+    if n > 0 { (n / 1000000000).to_u64() } else { 0 }
+}
+
+pub fn random_hex(bytes: u64) -> str needs { std.sys.Random } fails { Problem } {
+    let data = std.sys.Random.bytes(bytes) ?? fail problem("operating system random source failed")
+    std.text.to_hex(data)
+}
+
+pub fn read_config(path: str) -> Config needs { std.sys.Fs } fails { Problem } {
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, 256 * 1024) ?? fail problem("cannot open configuration as a bounded regular file")
+    let text = bytes.to_str() ?? fail problem("configuration must be UTF-8")
+    let cfg = try { std.json.decode<Config>(text)? } catch {
+        e => fail problem("invalid configuration near byte ${e.at} (check keys, types and required fields)")
+    }
+    match cfg {
+        .Controller(c) => c.validate()?
+        .Agent(a) => a.validate()?
+    }
+    cfg
+}
+
+pub fn exists(path: str) -> bool needs { std.sys.Fs } fails { Problem } {
+    match (try std.sys.Fs.stat(path)) {
+        .Ok(_) => true
+        .Err(e) if e.kind == .NotFound => false
+        .Err(_) => fail problem("cannot inspect state")
+    }
+}
+
+pub fn private_text(path: str, limit: u64) -> str needs { std.sys.Fs } fails { Problem } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow) ?? fail problem("cannot open private file")
+    defer { std.sys.Fs.close(move fd) ?? () }
+    let st = std.sys.Fs.stat_fd(fd) ?? fail problem("cannot inspect private file")
+    ensure(st.kind == .File && (st.mode & 0o077) == 0 && st.nlink == 1,
+        "credentials and state must be private regular files (mode 0600, no links)")?
+    let bytes = std.sys.Fs.read_regular_bounded_fd(fd, limit) ?? fail problem("cannot read private file or file too large")
+    bytes.to_str() ?? fail problem("private file must be UTF-8")
+}
+
+pub fn read_secret(path: str, github: bool) -> std.Redacted<str> needs { std.sys.Fs } fails { Problem } {
+    let raw = private_text(path, 4096)?
+    let s = raw.trim()
+    ensure(raw == s || raw == "$s\n" || raw == "$s\r\n", "a token file must contain one token")?
+    if github {
+        ensure(s.len() >= 32, "invalid GitHub token file")?
+        for i in 0..s.len() {
+            ensure(s.byte(i) >= 33 && s.byte(i) <= 126, "invalid GitHub token file")?
+        }
+    } else {
+        ensure(s.len() == 64 && std.enc.is_lower_hex(s), "invalid agent token (use crowdci keygen)")?
+    }
+    std.Redacted.new(move s)
+}
+
+pub fn agent_keys(cfg: ControllerConfig, github: std.Redacted<str>) -> Vec<std.Redacted<str>>
+    needs { std.sys.Fs } fails { Problem } {
+    let keys = Vec.new<std.Redacted<str>>()
+    for a in cfg.agents {
+        let key = read_secret(a.token_file, false)?
+        ensure(!github.eq_str(key.expose()), "agent and GitHub credentials must differ")?
+        for prev in keys {
+            ensure(!prev.eq_str(key.expose()), "agent tokens must be distinct")?
+        }
+        keys.push(move key)
+    }
+    keys
+}
+
+pub fn keygen(path: str) needs { std.sys.Fs, std.sys.Random } fails { Problem } {
+    let s = random_hex(32)?
+    let fd = std.sys.Fs.open(path, .CreateNew) ?? fail problem("cannot create token file (refusing to overwrite)")
+    defer { std.sys.Fs.close(move fd) ?? () }
+    std.sys.Fs.write_all(fd, "$s\n") ?? fail problem("cannot write token")
+    std.sys.Fs.sync(fd, .Stable) ?? fail problem("cannot sync token")
+}
+
+pub fn check_dir(dir: str) needs { std.sys.Fs } fails { Problem } {
+    let st = std.sys.Fs.stat(dir) ?? fail problem("cannot inspect state directory")
+    ensure(st.kind == .Dir && (st.mode & 0o077) == 0, "state directory must be private (mode 0700, no links)")?
+}
+
+pub fn own_state(dir: str) -> std.os.Fd from {} needs { std.sys.Fs } fails { Problem } {
+    std.sys.Fs.make_dir_all(dir) ?? fail problem("cannot create state directory")
+    check_dir(dir)?
+    let fd = std.sys.Fs.open("$dir/lock", .ReadWriteCreateNoFollow) ?? fail problem("cannot open state lock")
+    errdefer { std.sys.Fs.close(move fd) ?? () }
+    let st = std.sys.Fs.stat_fd(fd) ?? fail problem("cannot verify state lock")
+    ensure(st.kind == .File && st.nlink == 1, "invalid state lock")?
+    std.sys.Fs.lock(fd, .ExclusiveNonBlocking) ?? fail problem("state already in use or filesystem lacks locks")
+    move fd
+}
+
+pub fn save<T: std.Json>(path: str, value: T) needs { std.sys.Fs } fails { Problem } {
+    let body = std.json.encode(value)
+    std.sys.Fs.write_durable(path, body, .Stable) ?? fail problem("cannot durably commit journal")
+}
+
+pub fn load<T: std.Json>(path: str) -> T needs { std.sys.Fs } fails { Problem } {
+    let body = private_text(path, 1024 * 1024)?
+    std.json.decode<T>(body) ?? fail problem("invalid state journal, refusing to continue")
+}
+
+pub fn paused(dir: str) -> bool needs { std.sys.Fs } fails { Problem } {
+    exists("$dir/paused")?
+}
+
+pub fn set_pause(dir: str, pause: bool) needs { std.sys.Fs } fails { Problem } {
+    check_dir(dir)?
+    let path = "$dir/paused"
+    if pause {
+        save(path, true)?
+    } else if exists(path)? {
+        std.sys.Fs.remove(path) ?? fail problem("cannot resume")
+    }
+}

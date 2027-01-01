@@ -1,0 +1,19 @@
+Package {
+    name: "crowdci"
+    version: "1.0.0"
+    entry: "crowdci.main"
+    src: "src"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    ffi: Ffi {
+        symbols: [
+            "umask", "fstatvfs", "sysctlbyname", "MTLCreateSystemDefaultDevice",
+            "objc_release", "recommendedMaxWorkingSetSize", "CGEventSourceSecondsSinceLastEventType",
+            "geteuid"
+        ]
+        macos: Link { frameworks: ["CoreGraphics", "Metal"], libs: ["objc"] }
+    }
+    deps: [
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "tls.awslc", source: .Blood, allow_ffi: true, caps: [.Fs, .Random] }
+    ]
+}

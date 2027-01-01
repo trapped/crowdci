@@ -1,0 +1,37 @@
+{
+  "role": "controller",
+  "config": {
+    "state": "/var/lib/crowdci/controller",
+    "github_token_file": "/etc/crowdci/github.token",
+    "repositories": ["example/private-project"],
+    "pools": [
+      {
+        "label": "lab-arm64",
+        "platform": "linux/arm64",
+        "mode": "plain",
+        "requires_hw": { "memory_mb": 1024, "disk_mb": 4096 }
+      },
+      {
+        "label": "lab-arm64-build",
+        "platform": "linux/arm64",
+        "mode": "docker"
+      },
+      {
+        "label": "lab-x64",
+        "platform": "linux/amd64",
+        "mode": "plain"
+      },
+      {
+        "label": "lab-metal",
+        "platform": "macos/arm64",
+        "mode": "native",
+        "requires_hw": { "accelerator": "metal", "metal_working_set_mb": 4096, "memory_mb": 8192, "disk_mb": 20480 }
+      }
+    ],
+    "agents": [
+      { "id": "board", "token_file": "/etc/crowdci/board.token", "pools": ["lab-arm64", "lab-arm64-build"], "priority": 10 },
+      { "id": "desktop", "token_file": "/etc/crowdci/desktop.token", "pools": ["lab-x64", "lab-arm64"] },
+      { "id": "studio", "token_file": "/etc/crowdci/studio.token", "pools": ["lab-metal"] }
+    ]
+  }
+}

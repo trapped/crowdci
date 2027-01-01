@@ -1,0 +1,75 @@
+namespace crowdci
+
+pub shareable service QueueFeed {
+    fn begin(index: u64) -> u64
+    fn update(index: u64, epoch: u64, s: Snapshot)
+    fn fence(repo: str, finished: u64)
+    fn snapshot() -> Vec<Snapshot>
+}
+
+priv struct Source {
+    epoch: u64 = 0
+    snapshot: Snapshot = Snapshot {}
+}
+
+priv fn init_sources(repos: Vec<str>) -> std.sync.Shared<std.sync.Mutex<Vec<Source>>> {
+    std.sync.Shared.new_mutex<Vec<Source>>(Vec.filled<Source>(repos.len(), Source {}))
+}
+
+pub layer Feed(move repos: Vec<str>): QueueFeed {
+    let sources: std.sync.Shared<std.sync.Mutex<Vec<Source>>> =
+        init_sources(repos)
+
+    fn begin(index: u64) -> u64 {
+        std.sync.Shared.with_mutex(sources, { items => items[index].epoch })
+    }
+
+    fn update(index: u64, epoch: u64, s: Snapshot) {
+        std.sync.Shared.with_mutex(sources, { mut items =>
+            if items[index].epoch == epoch { items[index].snapshot = s.clone() }
+        })
+    }
+
+    fn fence(repo: str, finished: u64) {
+        std.sync.Shared.with_mutex(sources, { mut items =>
+            for i in 0..repos.len() {
+                if repos[i] != repo { continue }
+                items[i].epoch += 1
+                if finished != 0 {
+                    let jobs = items[i].snapshot.jobs.filter({ j => j.job != finished })
+                    items[i].snapshot.jobs = move jobs
+                }
+            }
+        })
+    }
+
+    fn snapshot() -> Vec<Snapshot> {
+        std.sync.Shared.with_mutex(sources, { items => items.map({ item => item.snapshot.clone() }) })
+    }
+}
+
+pub fn discover(cfg: ControllerConfig, api: GitHub)
+    needs { QueueFeed, std.tasks.Tasks, std.sys.Clock, std.sys.Stdio, http.Client } {
+    loop {
+        let delay = cfg.poll_seconds
+        for i in 0..cfg.repositories.len() {
+            let epoch = QueueFeed.begin(i)
+            match (try scan(api, cfg.repositories[i], cfg.pools)) {
+                .Ok(s) => QueueFeed.update(i, epoch, s)
+                .Err(e) => {
+                    std.sys.Stdio.eprintln("scan ${i + 1}: ${e.message}")
+                    QueueFeed.update(i, epoch, Snapshot {})
+                    if e.retry_seconds != 0 {
+                        for k in 0..cfg.repositories.len() {
+                            QueueFeed.update(k, QueueFeed.begin(k), Snapshot {})
+                        }
+                        delay = std.num.max(delay, e.retry_seconds)
+                        break
+                    }
+                }
+            }
+        }
+        std.tasks.sleep(std.time.seconds(delay.to_i64())) ?? return
+        continue
+    }
+}

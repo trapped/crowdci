@@ -1,0 +1,12 @@
+{
+  "role": "agent",
+  "config": {
+    "state": "/var/lib/crowdci/agent",
+    "token_file": "/etc/crowdci/studio.token",
+    "controller": "https://ci.example.org",
+    "executor": { "type": "native", "dedicated_account": true },
+    "input_idle_seconds": 300,
+    "min_disk_mb": 20480,
+    "min_free_mb": 8192
+  }
+}

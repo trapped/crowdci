@@ -1,0 +1,233 @@
+namespace crowdci
+
+@derive(std.Json)
+@std.Json(tag: "phase", rename_all: "snake_case", deny_unknown_fields)
+pub enum LocalState {
+    Idle
+    Assigned { ticket: Ticket }
+    Cleaned { receipt: Receipt }
+}
+
+@derive(std.Json)
+priv struct AgentStatus {
+    at: u64
+    operation: str
+    offer: Option<Offer>
+    lease: Option<str>
+}
+
+priv fn report(dir: str, op: str, offer: Option<Offer>, lease: Option<str>)
+    needs { std.sys.Fs, std.sys.Clock } fails { Problem } {
+    let status = AgentStatus { at: now(), operation: op.clone(), offer: offer.clone(), lease: lease.clone() }
+    std.sys.Fs.write_atomic("$dir/status.json", std.json.encode(status)) ?? fail problem("cannot write agent status")
+}
+
+pub struct Remote {
+    origin: str
+    key: std.Redacted<str>
+}
+
+priv fn call_controller(remote: Remote, path: str, body: str) -> http.ClientResponse
+    needs { http.Client } fails { Problem } {
+    ensure(valid_origin(remote.origin), "refusing insecure controller origin")?
+    let method: http.Method = if body.is_empty() { .Get } else { .Post }
+    let req = http.ClientRequest.new(method, "${remote.origin}$path")
+        .with_timeout(http.ClientTimeout { connect_ms: 5000, total_ms: 45000, headers_ms: 40000 })
+        .with_max_response_bytes(128 * 1024)
+        .with_bearer(remote.key.expose()) ?? fail problem("invalid agent credential")
+    if !body.is_empty() { req = req.with_json_body(body) }
+    let res = http.Client.execute(req) ?? fail problem("controller unreachable")
+    ensure(res.is_ok(), "controller returned HTTP ${res.status}")?
+    res
+}
+
+@derive(std.Json)
+priv struct Diagnosis { offer: Offer, pools: Vec<MatchReport> }
+
+priv fn diagnosis(remote: Remote, offer: Offer) -> Diagnosis needs { http.Client } fails { Problem } {
+    let res = call_controller(remote, "/v1/check", std.json.encode(offer))?
+    ensure(res.status == 200, "invalid controller response")?
+    let pools = res.json<Vec<MatchReport>>() ?? fail problem("invalid capability report")
+    Diagnosis { offer: offer.clone(), pools }
+}
+
+priv fn poll(remote: Remote, offer: Offer) -> Decision needs { http.Client } fails { Problem } {
+    let res = call_controller(remote, "/v1/poll", std.json.encode(offer))?
+    ensure(res.status == 200, "invalid poll response")?
+    res.json<Decision>() ?? fail problem("invalid controller decision")
+}
+
+priv fn acknowledge(remote: Remote, receipt: Receipt) needs { http.Client } fails { Problem } {
+    ensure(valid_id(receipt.id) && valid_name(receipt.engine.id), "invalid completion receipt")?
+    let res = call_controller(remote, "/v1/complete", std.json.encode(receipt))?
+    ensure(res.status == 204, "completion not acknowledged")?
+}
+
+priv fn reconcile(cfg: AgentConfig, remote: Remote) needs {
+    Daemon, http.Client, Posix, std.sys.Fs, std.sys.Clock, std.sys.Random
+} fails { Problem } {
+    let path = "${cfg.state}/worker.json"
+    if !exists(path)? { save(path, LocalState.Idle)? }
+    let state = load<LocalState>(path)?
+    let receipt: Receipt = match state {
+        .Idle => return
+        .Assigned(t) => {
+            ensure(t.valid(), "invalid stored ticket")?
+            report(cfg.state, "recovering", .None, .Some(t.id.clone()))?
+            match cfg.executor {
+                .Docker(_) => clean_docker(t)?
+                .Native(_) => clean_native(cfg.state, t)?
+            }
+            let done = Receipt { id: t.id.clone(), engine: t.engine.clone() }
+            save(path, LocalState.Cleaned(done.clone()))?
+            done
+        }
+        .Cleaned(r) => r.clone()
+    }
+    acknowledge(remote, receipt)?
+    save(path, LocalState.Idle)?
+}
+
+pub fn probe(cfg: AgentConfig, ready: bool) -> Offer needs {
+    Posix, Mac, std.os.Libc, std.sys.Process, std.sys.Random, std.sys.Fs, Daemon
+} fails { Problem } {
+    let h = inventory(cfg.disk_path ?? cfg.state.clone())?
+    let avail = availability(cfg, h)?
+    if !ready && avail == .Ready { avail = .Warming }
+    match cfg.executor {
+        .Native(_) => Offer {
+            instance: instance_id(cfg.state)?, timeout_minutes: cfg.timeout_minutes, engine: native_engine(cfg.state)?, hardware: h, capacity: .Native, availability: avail
+        }
+        .Docker(d) => docker_offer(instance_id(cfg.state)?, cfg.timeout_minutes, d, docker_info()?, h, avail)?
+    }
+}
+
+pub fn prepare(cfg: AgentConfig, offer: Offer) needs { Daemon, std.sys.Fs, http.Client } fails { Problem } {
+    match cfg.executor {
+        .Docker(d) => {
+            prepare_image(false, offer.engine.platform)?
+            if d.builder.is_some() { prepare_image(true, offer.engine.platform)? }
+        }
+        .Native(_) => { let _ = prepare_native(cfg.state, offer.engine.platform)? }
+    }
+}
+
+pub fn validate_start(t: Ticket, o: Offer, at: u64, max_minutes: u64, jit: str) fails { Problem } {
+    ensure(t.valid() && valid_jit(jit) && t.engine == o.engine && o.valid() && o.fit(t.pool, max_minutes) == .Compatible,
+        "incompatible assignment")?
+    ensure(o.availability == .Ready && t.deadline > at && t.deadline - at <= max_minutes * 60 + 30,
+        "device busy or deadline outside local limits")?
+}
+
+priv struct Agent {
+    cfg: AgentConfig
+    remote: Remote
+    prepared: Option<Engine> = .None
+    quiet_since: Option<u64> = .None
+}
+
+priv fn attempt(mut agent: Agent, signals: std.sys.SignalWatcher) -> bool needs {
+    Daemon, Posix, Mac, std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Random,
+    std.sys.Stdio, std.sys.Signals, std.sys.Process, http.Client
+} fails { Problem } {
+    let cfg = agent.cfg
+    reconcile(cfg, agent.remote)?
+    let o = probe(cfg, true)?
+    if agent.prepared != .Some(o.engine.clone()) {
+        report(cfg.state, "preparing", .Some(o.clone()), .None)?
+        prepare(cfg, o)?
+        agent.prepared = .Some(o.engine.clone())
+        o = probe(cfg, true)?
+    }
+    let at = std.sys.Clock.now()
+    if o.availability != .Ready {
+        agent.quiet_since = .None
+    } else {
+        let start = agent.quiet_since ?? at
+        agent.quiet_since = .Some(start)
+        if at < start || at - start < cfg.quiet_seconds * 1000000000 { o.availability = .Warming }
+    }
+    report(cfg.state, "polling", .Some(o.clone()), .None)?
+    if stopping(signals, 0)? { return true }
+    let decision = poll(agent.remote, o)?
+    let ticket = match decision {
+        .Wait => {
+            report(cfg.state, "idle", .Some(o.clone()), .None)?
+            return false
+        }
+        .Recover(t) => t.clone()
+        .Start { ticket, .. } => ticket.clone()
+    }
+    ensure(ticket.valid() && ticket.engine == o.engine, "mismatched recovery identity")?
+    agent.quiet_since = .None
+    // Journal only non-secret identity. Any error from here goes through
+    // reconciliation before another poll, including a failed worker start.
+    save("${cfg.state}/worker.json", LocalState.Assigned(ticket.clone()))?
+    if decision is .Start { jit, .. } {
+        if !stopping(signals, 0)? {
+            let latest = probe(cfg, true)?
+            let result: Result<(), Problem> = try {
+                validate_start(ticket, o, now(), cfg.timeout_minutes, jit)?
+                validate_start(ticket, latest, now(), cfg.timeout_minutes, jit)?
+                report(cfg.state, "running", .Some(o.clone()), .Some(ticket.id.clone()))?
+                match cfg.executor {
+                    .Docker(d) => run_docker(d, ticket, jit, cfg.timeout_minutes)?
+                    .Native(_) => run_native(cfg.state, ticket, jit, cfg.timeout_minutes)?
+                }
+                .Ok(())
+            } catch { e => .Err(e) }
+            if result is .Err(e) {
+                agent.prepared = .None
+                std.sys.Stdio.eprintln("worker: ${e.message}")
+            }
+        } else {
+            reconcile(cfg, agent.remote)?
+            return true
+        }
+    }
+    reconcile(cfg, agent.remote)?
+    report(cfg.state, "idle", .None, .None)?
+    false
+}
+
+priv fn stopping(signals: std.sys.SignalWatcher, delay_s: u64) -> bool
+    needs { std.sys.Signals } fails { Problem } {
+    let signal = std.sys.Signals.wait(signals, .Some(delay_s * 1000000000)) ?? fail problem("service signal wait failed")
+    signal.is_some()
+}
+
+pub fn run_agent(cfg: AgentConfig, doctor: bool) needs {
+    Daemon, Posix, Mac, std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Random,
+    std.sys.Stdio, std.sys.Signals, std.sys.Process, http.Client
+} fails { Problem } {
+    let remote = Remote { origin: cfg.controller.clone(), key: read_secret(cfg.token_file, false)? }
+    let fd = own_state(cfg.state)?
+    defer { std.sys.Fs.close(move fd) ?? () }
+    if doctor {
+        let offer = probe(cfg, true)?
+        let verdict = diagnosis(remote, offer)?
+        show_json(verdict)?
+        ensure(verdict.pools.any({ p => p.fit is .Compatible | .LowMemory | .LowDisk }), "no compatible pool")?
+        prepare(cfg, offer)?
+        return
+    }
+    let signals = std.sys.Signals.open([.Int, .Term]) ?? fail problem("cannot watch service signals")
+    defer { signals.close() ?? () }
+    let agent = Agent { cfg: cfg.clone(), remote }
+    let backoff = cfg.poll_seconds
+    loop {
+        match (try attempt(mut agent, signals)) {
+            .Ok(true) => break
+            .Ok(false) => backoff = cfg.poll_seconds
+            .Err(e) => {
+                std.sys.Stdio.eprintln("agent: ${e.message}")
+                report(cfg.state, "retrying", .None, .None)?
+                agent.quiet_since = .None
+                backoff = std.num.min(60u64, backoff * 2)
+            }
+        }
+        if stopping(signals, backoff)? { break }
+        continue
+    }
+    report(cfg.state, "stopped", .None, .None)?
+}

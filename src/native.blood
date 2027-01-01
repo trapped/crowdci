@@ -1,0 +1,102 @@
+namespace crowdci
+
+/// Native is a separate, explicit trust decision. It is the only backend
+/// that can offer the host Metal device. Never run this service as root.
+pub const ACTIONS_VERSION: str = "2.339.1"
+
+pub fn native_asset(p: Platform) -> (str, str) {
+    match p {
+        .Arm64 => ("linux-arm64", "e281e58381a03c67a5f4387b0323ac57c879e24872a46e14570b1ef0690f49d0")
+        .Amd64 => ("linux-x64", "54f810059f43463d2caf9d57fec2fc04fab8f57fd207c6d77be57ff7f07ba11f")
+        .MacArm64 => ("osx-arm64", "7858ee3f0b31047857e4d2a5ab1858ac57dc585152033cc3c806434376826962")
+    }
+}
+
+pub fn native_engine(dir: str) -> Engine needs { std.sys.Fs, std.sys.Random, Posix } fails { Problem } {
+    ensure(Posix.uid() != 0, "use an unprivileged dedicated account for native jobs")?
+    Engine { id: instance_id(dir)?, platform: host_platform()? }
+}
+
+pub fn instance_id(dir: str) -> str needs { std.sys.Fs, std.sys.Random } fails { Problem } {
+    let path = "$dir/instance.json"
+    if !exists(path)? { save(path, random_hex(16)?)? }
+    let id = load<str>(path)?
+    ensure(valid_id(id), "corrupt agent identity")?
+    id
+}
+
+priv fn check_digest(data: [u8], digest: str) fails { Problem } {
+    ensure(std.enc.hex_32(std.crypto.sha256(data)) == digest, "native Actions archive failed its SHA-256 check")?
+}
+
+pub fn prepare_native(dir: str, p: Platform) -> str needs { http.Client, std.sys.Fs } fails { Problem } {
+    let (platform, digest) = native_asset(p)
+    let file = "actions-runner-$platform-$ACTIONS_VERSION.tar.gz"
+    let path = "$dir/$file"
+    let limit: u64 = 192 * 1024 * 1024
+    if !exists(path)? {
+        let url = "https://github.com/actions/runner/releases/download/v$ACTIONS_VERSION/$file"
+        let req = http.ClientRequest.get(url)
+            .with_timeout(http.ClientTimeout { total_ms: 300000 })
+            .with_max_response_bytes(limit)
+        let res = http.execute_with_redirects(req, http.RedirectConfig { max_redirects: 3 })
+            ?? fail problem("failed to download pinned Actions runner")
+        ensure(res.status == 200, "Actions download failed")?
+        check_digest(res.bytes(), digest)?
+        std.sys.Fs.write_durable(path, res.bytes(), .Stable) ?? fail problem("cannot cache Actions archive")
+    } else {
+        let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, limit) ?? fail problem("cannot open Actions archive")
+        check_digest(bytes, digest)?
+    }
+    path
+}
+
+priv fn native_command(work: str, jit: str, budget: u64) -> std.sys.Command {
+    let cmd = std.sys.command("$work/run.sh")
+    cmd.env = .Some([
+        "PATH=/usr/bin:/bin:/usr/sbin:/sbin:/usr/local/bin:/opt/homebrew/bin",
+        "HOME=$work/home", "TMPDIR=$work/tmp", "LANG=en_US.UTF-8",
+        "ACTIONS_RUNNER_INPUT_JITCONFIG=$jit"
+    ])
+    cmd.cwd = work.clone()
+    cmd.timeout_ns = budget * 1000000000
+    cmd.stdout = .Null
+    cmd.stderr = .Null
+    cmd
+}
+
+pub fn run_native(dir: str, t: Ticket, jit: str, max_minutes: u64)
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random, Posix, http.Client } fails { Problem } {
+    ensure(t.valid() && valid_jit(jit) && t.pool.mode == .Native && native_engine(dir)? == t.engine,
+        "invalid native assignment")?
+    let archive = prepare_native(dir, t.engine.platform)?
+    let work = "$dir/${t.name()}"
+    std.sys.Fs.create_dir_mode(work, 0o700) ?? fail problem("cannot create fresh native workspace")
+    let extract = std.sys.command("/usr/bin/tar")
+    extract.args = ["-xzf", archive, "-C", work.clone()]
+    extract.env = .Some(["PATH=/usr/bin:/bin"])
+    extract.timeout_ns = 60000000000
+    extract.stdout = .Null
+    extract.stderr = .Null
+    let _ = std.sys.Process.run(extract) ?? fail problem("cannot extract verified native runner")
+    for folder in ["home", "tmp"] {
+        std.sys.Fs.create_dir_mode("$work/$folder", 0o700) ?? fail problem("cannot create private working directories")
+    }
+    let at = now()
+    ensure(t.deadline > at, "native ticket expired")?
+    let budget = std.num.min(max_minutes * 60, t.deadline - at)
+    let cmd = native_command(work, jit, budget)
+    // A native runner is not a Docker object. A machine crash leaves no safe
+    // automatic proof that all descendants stopped. Keep this explicit fence.
+    save("$dir/native-active.json", t.id)?
+    let outputs = std.sys.run_batch([cmd], 1) ?? fail problem("native process state unknown, recovery required")
+    ensure(outputs.len() == 1, "missing native exit status")?
+    std.sys.Fs.remove("$dir/native-active.json") ?? fail problem("cannot clear native execution marker")
+    ensure(outputs[0].status is .Code(0), "native runner failed or reached its time limit")?
+}
+
+pub fn clean_native(dir: str, t: Ticket) needs { std.sys.Fs, std.sys.Random, Posix } fails { Problem } {
+    ensure(t.valid() && t.pool.mode == .Native && native_engine(dir)? == t.engine, "invalid native recovery ticket")?
+    ensure(!exists("$dir/native-active.json")?, "native job interrupted, verify shutdown before removing native-active.json")?
+    std.sys.Fs.remove_tree("$dir/${t.name()}") ?? fail problem("cannot clean native workspace")
+}

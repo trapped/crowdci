@@ -1,0 +1,18 @@
+namespace crowdci
+
+test "runner cannot inherit the host socket or elevated builder privileges" {
+    let t = lab_ticket()
+    let budget = Budget { memory_mb: 2048, cpu_millis: 1500 }
+    let plain = container(t, budget, false, "example")
+    assert !plain.host_config.privileged && plain.env.len() == 2 && plain.host_config.device_requests.is_empty()
+    assert plain.host_config.memory == 2147483648 && plain.host_config.memory_swap == plain.host_config.memory
+    assert plain.host_config.nano_cpus == 1500000000
+    let wire = std.json.encode(plain)
+    assert wire.contains("\"NanoCpus\":1500000000") && !wire.contains("docker.sock")
+    t.pool.mode = .Docker
+    let runner = container(t, budget, false, "example")
+    let builder = container(t, budget, true, "")
+    assert !runner.host_config.privileged && builder.host_config.privileged
+    assert runner.env[2].starts_with("DOCKER_HOST=tcp://crowdci-")
+    assert !std.json.encode(builder).contains("JITCONFIG") && builder.healthcheck.is_some()
+}

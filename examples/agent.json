@@ -1,0 +1,19 @@
+{
+  "role": "agent",
+  "config": {
+    "state": "/var/lib/crowdci/agent",
+    "token_file": "/etc/crowdci/desktop.token",
+    "controller": "http://127.0.0.1:8787",
+    "executor": {
+      "type": "docker",
+      "config": {
+        "socket": "/var/run/docker.sock",
+        "runner": { "memory_mb": 2048, "cpu_millis": 1500 }
+      }
+    },
+    "max_load_percent": 65,
+    "min_free_mb": 1024,
+    "min_disk_mb": 4096,
+    "quiet_seconds": 60
+  }
+}

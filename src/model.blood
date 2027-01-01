@@ -1,0 +1,309 @@
+namespace crowdci
+
+/// Only fixed diagnostics cross the process boundary. Never propagate response
+/// bodies, credentials, command lines or parsed JSON into the logs.
+pub struct Problem { message: str, retry_seconds: u64 = 0 }
+
+pub fn problem(message: str) -> Problem { Problem { message: message.clone() } }
+
+pub fn ensure(ok: bool, message: str) fails { Problem } {
+    if !ok { fail problem(message) }
+}
+
+pub fn lower(s: str) -> str { std.text.ascii_lower_str(s) }
+
+pub fn valid_name(s: str) -> bool {
+    if s.is_empty() || s.len() > 100 { return false }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) { continue }
+        if i == 0 || !(c == 45 || c == 95 || c == 46) { return false }
+    }
+    true
+}
+
+pub fn valid_repo(s: str) -> bool {
+    let parts = s.split("/")
+    parts.len() == 2 && valid_name(parts[0]) && valid_name(parts[1])
+        && parts[0].len() <= 39 && !parts[0].contains(".") && !parts[0].contains("_")
+        && !parts[0].ends_with("-")
+}
+
+pub fn valid_label(s: str) -> bool {
+    if !valid_name(s) { return false }
+    let label = lower(s)
+    if label.starts_with("ubuntu-") || label.starts_with("macos-") || label.starts_with("windows-") {
+        return false
+    }
+    match label {
+        "self-hosted" | "linux" | "windows" | "macos" | "arm" | "arm64" | "x64" | "x86" | "gpu" | "metal" | "nvidia" | "amd" => false
+        _ => true
+    }
+}
+
+pub fn valid_id(s: str) -> bool { s.len() == 32 && std.enc.is_lower_hex(s) }
+
+@derive(Copy, Eq, std.Json)
+pub enum Platform {
+    @std.Json(rename: "linux/arm64") Arm64
+    @std.Json(rename: "linux/amd64") Amd64
+    @std.Json(rename: "macos/arm64") MacArm64
+}
+
+pub fn Platform.label(p: Platform) -> str {
+    match p { .Arm64 | .MacArm64 => "ARM64", .Amd64 => "X64" }
+}
+
+pub fn Platform.spec(p: Platform) -> str {
+    match p { .Arm64 => "linux/arm64", .Amd64 => "linux/amd64", .MacArm64 => "macos/arm64" }
+}
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum Mode { Plain, Docker, Native }
+
+pub fn Platform.os_label(p: Platform) -> str {
+    if p == .MacArm64 { "macOS" } else { "Linux" }
+}
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum Accelerator { None, Gpu, Metal, Nvidia, Amd }
+
+@derive(Copy, Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Requirements {
+    cpu_millis: u64 = 0
+    memory_mb: u64 = 0
+    disk_mb: u64 = 0
+    accelerator: Accelerator = .None
+    gpu_count: u64 = 0
+    metal_working_set_mb: u64 = 0
+}
+
+pub fn Requirements.validate(r: Requirements, p: Platform, mode: Mode) fails { Problem } {
+    ensure(r.memory_mb <= 16777216 && r.disk_mb <= 1073741824 && r.cpu_millis <= 4096000,
+        "pool resource minimum exceeds supported bounds")?
+    ensure(r.gpu_count <= 64 && (r.gpu_count == 0 || r.accelerator != .None),
+        "gpu_count requires an accelerator")?
+    ensure(r.metal_working_set_mb <= 16777216 && (r.metal_working_set_mb == 0 || r.accelerator == .Metal),
+        "metal_working_set_mb requires Metal")?
+    if p == .MacArm64 {
+        ensure(mode == .Native && (r.accelerator is .None | .Metal | .Gpu),
+            "macOS requires native execution and supports Metal GPUs")?
+    } else {
+        ensure(r.accelerator != .Metal, "Metal requires a native macOS pool")?
+        ensure(mode == .Native || r.accelerator is .None | .Nvidia,
+            "container GPU jobs require the NVIDIA runtime")?
+    }
+}
+
+pub fn Pool.labels(p: Pool) -> Vec<str> {
+    let labels: Vec<str> = ["self-hosted", p.platform.os_label(), p.platform.label(), p.label.clone()]
+    if p.requires_hw.accelerator != .None { labels.push("gpu") }
+    match p.requires_hw.accelerator {
+        .Metal => labels.push("metal")
+        .Nvidia => labels.push("nvidia")
+        .Amd => labels.push("amd")
+        _ => ()
+    }
+    labels
+}
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Pool {
+    label: str
+    platform: Platform
+    mode: Mode
+    requires_hw: Requirements = Requirements {}
+}
+
+pub fn Pool.can_take(p: Pool, labels: Vec<str>) -> bool {
+    if labels.is_empty() { return false }
+    let advertised = p.labels()
+    labels.all({ raw => advertised.any({ item => lower(item) == lower(raw) }) })
+}
+
+/// Requiring exactly one custom selector prevents a hosted or generic
+/// self-hosted job from triggering provisioning.
+pub fn Pool.matches(p: Pool, labels: Vec<str>) -> bool {
+    let advertised = p.labels()
+    let found = false
+    for raw in labels {
+        let l = lower(raw)
+        if l == lower(p.label) {
+            if found { return false }
+            found = true
+        } else if !advertised.any({ item => lower(item) == l }) {
+            return false
+        }
+    }
+    found
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Node {
+    id: str
+    token_file: str
+    pools: Vec<str>
+    priority: u64 = 100
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct ControllerConfig {
+    state: str
+    github_token_file: str
+    repositories: Vec<str>
+    pools: Vec<Pool>
+    agents: Vec<Node>
+    port: u16 = 8787
+    behind_proxy: bool = false
+    poll_seconds: u64 = 60
+    timeout_minutes: u64 = 35
+}
+
+@derive(Copy, Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Budget {
+    memory_mb: u64
+    cpu_millis: u64
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct DockerConfig {
+    socket: str = "/var/run/docker.sock"
+    runner: Budget
+    builder: Option<Budget> = .None
+    nvidia: bool = false
+}
+
+@derive(std.Json)
+@std.Json(tag: "type", rename_all: "lowercase", deny_unknown_fields)
+pub enum Executor {
+    Docker { config: DockerConfig }
+    Native { dedicated_account: bool }
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct AgentConfig {
+    state: str
+    token_file: str
+    controller: str
+    executor: Executor
+    disk_path: Option<str> = .None
+    min_disk_mb: u64 = 1024
+    input_idle_seconds: u64 = 0
+    max_load_percent: u64 = 65
+    quiet_seconds: u64 = 60
+    poll_seconds: u64 = 5
+    timeout_minutes: u64 = 35
+    min_free_mb: u64 = 0
+}
+
+@derive(std.Json)
+@std.Json(tag: "role", rename_all: "lowercase", deny_unknown_fields)
+pub enum Config {
+    Controller { config: ControllerConfig }
+    Agent { config: AgentConfig }
+}
+
+pub fn Config.state(cfg: Config) -> str {
+    match cfg {
+        .Controller(c) => c.state.clone()
+        .Agent(a) => a.state.clone()
+    }
+}
+
+pub fn valid_path(s: str) -> bool {
+    s.starts_with("/") && !s.ends_with("/") && !s.contains("//") && !s.contains("/../")
+        && !s.ends_with("/..") && !s.contains("/./") && !s.ends_with("/.")
+        && !s.contains("\x00") && !s.contains("\n") && !s.contains("\r") && s.len() < 4096
+}
+
+pub fn valid_origin(s: str) -> bool {
+    let https = s.starts_with("https://")
+    if !https && !s.starts_with("http://") { return false }
+    let n: u64 = if https { 8 } else { 7 }
+    let parts = s[n..s.len()].clone().split(":")
+    if parts.is_empty() || parts.len() > 2 || parts[0].len() > 253 { return false }
+    let host = parts[0]
+    if !https && host != "127.0.0.1" { return false }
+    if host.is_empty() || host.starts_with(".") || host.ends_with(".") { return false }
+    for label in host.split(".") {
+        if !valid_name(label) || label.len() > 63 || label.contains("_") || label.ends_with("-") { return false }
+    }
+    if parts.len() == 2 {
+        let port = std.num.parse_u64(parts[1]) ?? return false
+        if port < 1 || port > 65535 || "$port" != parts[1] { return false }
+    }
+    true
+}
+
+pub fn Budget.validate(b: Budget) fails { Problem } {
+    ensure(b.cpu_millis >= 100 && b.cpu_millis <= 256000, "cpu_millis must be 100..256000")?
+    ensure(b.memory_mb >= 256 && b.memory_mb <= 1048576, "memory_mb must be 256..1048576")?
+}
+
+pub fn AgentConfig.validate(a: AgentConfig) fails { Problem } {
+    ensure(valid_path(a.state) && valid_path(a.token_file),
+        "agent state and token_file must be clean absolute paths")?
+    ensure(valid_origin(a.controller), "controller must be an HTTPS origin or http://127.0.0.1:PORT")?
+    ensure(a.poll_seconds >= 1 && a.poll_seconds <= 15, "agent poll_seconds must be 1..15")?
+    ensure(a.timeout_minutes >= 1 && a.timeout_minutes <= 180, "timeout_minutes must be 1..180")?
+    ensure(a.max_load_percent > 0 && a.max_load_percent <= 100, "max_load_percent must be 1..100")?
+    ensure(a.quiet_seconds <= 86400, "quiet_seconds must be 0..86400")?
+    ensure(a.min_free_mb <= 1048576, "min_free_mb must be at most 1048576")?
+    ensure(a.min_disk_mb <= 1073741824, "min_disk_mb is out of range")?
+    if a.disk_path is .Some(path) { ensure(valid_path(path) || path == "/", "invalid disk_path")? }
+    ensure(a.input_idle_seconds <= 86400, "input_idle_seconds must be 0..86400")?
+    match a.executor {
+        .Docker(d) => {
+            ensure(valid_path(d.socket), "Docker socket must be an absolute path")?
+            d.runner.validate()?
+            if d.builder is .Some(b) { b.validate()? }
+        }
+        .Native(enabled) => ensure(enabled, "native execution requires a dedicated account and explicit consent")?
+    }
+}
+
+pub fn ControllerConfig.validate(c: ControllerConfig) fails { Problem } {
+    ensure(valid_path(c.state) && valid_path(c.github_token_file),
+        "controller state and github_token_file must be clean absolute paths")?
+    ensure(c.port > 0, "port must be 1..65535")?
+    ensure(c.poll_seconds >= 10 && c.poll_seconds <= 300, "controller poll_seconds must be 10..300")?
+    ensure(c.timeout_minutes >= 1 && c.timeout_minutes <= 180, "timeout_minutes must be 1..180")?
+    ensure(!c.repositories.is_empty() && c.repositories.len() <= 20, "configure 1..20 repositories")?
+    ensure(c.poll_seconds >= 3 * c.repositories.len(), "increase poll_seconds to protect the GitHub request budget")?
+    ensure(!c.agents.is_empty() && c.agents.len() <= 128, "configure 1..128 agents")?
+    ensure(!c.pools.is_empty() && c.pools.len() <= 32, "configure 1..32 pools")?
+    let repos = Set.new<str>()
+    for r in c.repositories {
+        ensure(valid_repo(r) && repos.insert(lower(r)), "invalid or duplicate owner/repository")?
+    }
+    let labels = Set.new<str>()
+    for p in c.pools {
+        p.requires_hw.validate(p.platform, p.mode)?
+        ensure(valid_label(p.label) && labels.insert(lower(p.label)), "invalid or duplicate custom pool label")?
+    }
+    let names = Set.new<str>()
+    let paths = Set.new<str>()
+    let covered = Set.new<str>()
+    let _ = paths.insert(c.github_token_file.clone())
+    for a in c.agents {
+        ensure(valid_name(a.id) && names.insert(lower(a.id)), "invalid or duplicate agent ID")?
+        ensure(valid_path(a.token_file) && paths.insert(a.token_file.clone()), "use a distinct absolute token_file for each identity")?
+        ensure(a.priority <= 10000, "priority must be 0..10000")?
+        ensure(!a.pools.is_empty(), "each agent needs at least one pool")?
+        let seen = Set.new<str>()
+        for label in a.pools {
+            ensure(labels.contains(lower(label)) && seen.insert(lower(label)), "unknown or duplicate agent pool")?
+            let _ = covered.insert(lower(label))
+        }
+    }
+    ensure(covered.len() == labels.len(), "a pool has no enrolled agents")?
+}

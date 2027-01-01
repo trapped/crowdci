@@ -1,0 +1,26 @@
+[Unit]
+Description=CrowdCI controller
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=crowdci-controller
+Group=crowdci-controller
+StateDirectory=crowdci/controller
+StateDirectoryMode=0700
+UMask=0077
+ExecStartPre=/usr/local/bin/crowdci check /etc/crowdci/controller.json
+ExecStart=/usr/local/bin/crowdci run /etc/crowdci/controller.json
+Restart=always
+RestartSec=10s
+KillMode=mixed
+TimeoutStopSec=90s
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+LimitCORE=0
+
+[Install]
+WantedBy=multi-user.target

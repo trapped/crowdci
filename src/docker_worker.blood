@@ -1,0 +1,202 @@
+namespace crowdci
+
+priv const MANAGED: str = "io.crowdci.managed"
+priv const LEASE: str = "io.crowdci.lease"
+
+priv fn labels(t: Ticket) -> Map<str, str> {
+    let labels = Map.new<str, str>()
+    labels.insert(MANAGED.clone(), "true")
+    labels.insert(LEASE.clone(), t.name())
+    labels
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "PascalCase")
+priv struct Resource { name: str, labels: Map<str, str> }
+
+@derive(std.Json)
+@std.Json(rename_all: "PascalCase")
+priv struct GpuRequest {
+    driver: str = "nvidia"
+    count: i64 = -1
+    capabilities: Vec<Vec<str>> = [["gpu"]]
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "PascalCase")
+priv struct Limits {
+    network_mode: str
+    privileged: bool
+    memory: u64
+    memory_swap: u64
+    nano_cpus: u64
+    cpu_shares: u64 = 128
+    pids_limit: u64
+    oom_score_adj: u64 = 1000
+    binds: Vec<str>
+    @std.Json(omit_empty) device_requests: Vec<GpuRequest> = []
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "PascalCase")
+priv struct Healthcheck {
+    @std.Json(rename: "Test") probe: Vec<str> = ["CMD", "docker", "info"]
+    interval: u64 = 1000000000
+    timeout: u64 = 3000000000
+    retries: u64 = 30
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "PascalCase")
+priv struct Container {
+    image: str
+    user: str
+    labels: Map<str, str>
+    host_config: Limits
+    env: Vec<str>
+    @std.Json(omit_empty) cmd: Vec<str> = []
+    @std.Json(omit_empty) entrypoint: Vec<str> = []
+    @std.Json(omit_empty) healthcheck: Option<Healthcheck> = .None
+}
+
+priv fn container(t: Ticket, b: Budget, builder: bool, jit: str) -> Container {
+    let name = t.name()
+    let bytes = b.memory_mb * 1048576
+    let limits = Limits {
+        network_mode: name.clone()
+        privileged: builder
+        memory: bytes
+        memory_swap: bytes
+        nano_cpus: b.cpu_millis * 1000000
+        pids_limit: if builder { 512 } else { 256 }
+        binds: ["$name:/home/runner/_work"]
+    }
+    if builder {
+        return Container {
+            image: image_ref(true), user: "0:0", labels: labels(t), host_config: limits,
+            env: ["DOCKER_TLS_CERTDIR="], cmd: ["--tls=false"], healthcheck: .Some(Healthcheck {})
+        }
+    }
+    let env: Vec<str> = ["RUNNER_ALLOW_RUNASROOT=1", "ACTIONS_RUNNER_INPUT_JITCONFIG=$jit"]
+    if t.pool.mode == .Docker { env.push("DOCKER_HOST=tcp://$name-builder:2375") }
+    if t.pool.requires_hw.accelerator == .Nvidia { limits.device_requests.push(GpuRequest {}) }
+    Container {
+        image: image_ref(false), user: "0:0", labels: labels(t), host_config: limits,
+        env, entrypoint: ["/home/runner/run.sh"]
+    }
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "PascalCase")
+priv struct Created { id: str }
+
+@derive(std.Json)
+@std.Json(rename_all: "PascalCase")
+priv struct Health { status: str }
+
+@derive(std.Json)
+@std.Json(rename_all: "PascalCase")
+priv struct ProcessState {
+    running: bool
+    exit_code: i64
+    health: Option<Health> = .None
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "PascalCase")
+priv struct Tags { labels: Map<str, str> }
+
+@derive(std.Json)
+@std.Json(rename_all: "PascalCase")
+priv struct Inspect {
+    id: str
+    config: Tags
+    state: ProcessState
+}
+
+priv fn owned(tags: Tags, t: Ticket) -> bool {
+    tags.labels.lookup(MANAGED) == .Some("true") && tags.labels.lookup(LEASE) == .Some(t.name())
+}
+
+priv fn object_id(id: str) -> bool { id.len() == 64 && std.enc.is_lower_hex(id) }
+
+priv fn start(t: Ticket, suffix: str, data: Container) -> str needs { Daemon } fails { Problem } {
+    let path = "/containers/create?name=${t.name()}-$suffix&platform=${t.engine.platform.spec()}"
+    let r = docker("POST", path, std.json.encode(data))?
+    let created = unpack<Created>(r)?
+    ensure(object_id(created.id), "invalid Docker container ID")?
+    let _ = docker("POST", "/containers/${created.id}/start")?
+    created.id.clone()
+}
+
+priv fn healthy(id: str, t: Ticket) -> Inspect needs { Daemon } fails { Problem } {
+    let info = unpack<Inspect>(docker("GET", "/containers/$id/json")?)?
+    ensure(info.id == id && owned(info.config, t), "Docker container ownership mismatch")?
+    info
+}
+
+priv fn within_budget(t: Ticket, stop_ns: u64) needs { std.sys.Clock } fails { Problem } {
+    ensure(now() < t.deadline && std.sys.Clock.now() < stop_ns, "worker time limit reached")?
+}
+
+pub fn run_docker(config: DockerConfig, t: Ticket, jit: str, max_minutes: u64)
+    needs { Daemon, std.sys.Clock } fails { Problem } {
+    ensure(t.valid() && valid_jit(jit) && t.pool.mode != .Native, "invalid Docker assignment")?
+    ensure(t.pool.requires_hw.accelerator != .Nvidia || config.nvidia, "GPU passthrough was not enabled")?
+    ensure(docker_info()?.engine()? == t.engine, "Docker daemon changed")?
+    let stop = std.sys.Clock.now() + max_minutes * 60000000000
+    within_budget(t, stop)?
+    let name = t.name()
+    let data = std.json.encode(Resource { name: name.clone(), labels: labels(t) })
+    let _ = docker("POST", "/networks/create", data)?
+    let volume = unpack<Tags>(docker("POST", "/volumes/create", data)?)?
+    ensure(owned(volume, t), "Docker volume ownership mismatch")?
+    if t.pool.mode == .Docker {
+        let b = config.builder ?? fail problem("privileged builder disabled")
+        let id = start(t, "builder", container(t, b, true, ""))?
+        let ready = for _ in 0..60 {
+            within_budget(t, stop)?
+            let info = healthy(id, t)?
+            ensure(info.state.running, "builder stopped during startup")?
+            if info.state.health is .Some(h) && h.status == "healthy" {
+                break true
+            }
+            std.time.sleep(std.time.seconds(1))
+        } else { false }
+        ensure(ready, "builder readiness timeout")?
+    }
+    within_budget(t, stop)?
+    let runner_id = start(t, "runner", container(t, config.runner, false, jit))?
+    loop {
+        within_budget(t, stop)?
+        let info = healthy(runner_id, t)?
+        if !info.state.running {
+            ensure(info.state.exit_code == 0, "Actions runner exited unsuccessfully")?
+            return
+        }
+        std.time.sleep(std.time.seconds(2))
+        continue
+    }
+}
+
+priv fn remove_container(t: Ticket, suffix: str) needs { Daemon } fails { Problem } {
+    let r = docker("GET", "/containers/${t.name()}-$suffix/json", "", true)?
+    if r.status == 404 { return }
+    let c = unpack<Inspect>(r)?
+    ensure(object_id(c.id) && owned(c.config, t), "refusing to delete unowned container")?
+    let _ = docker("DELETE", "/containers/${c.id}?force=1&v=1", "", true)?
+}
+
+pub fn clean_docker(t: Ticket) needs { Daemon } fails { Problem } {
+    ensure(t.valid() && t.pool.mode != .Native, "invalid Docker recovery ticket")?
+    ensure(docker_info()?.engine()? == t.engine, "cleanup requires original Docker daemon")?
+    remove_container(t, "runner")?
+    remove_container(t, "builder")?
+    for kind in ["volumes", "networks"] {
+        let path = "/$kind/${t.name()}"
+        let r = docker("GET", path, "", true)?
+        if r.status == 404 { continue }
+        ensure(owned(unpack<Tags>(r)?, t), "refusing to delete unowned Docker resource")?
+        let _ = docker("DELETE", path, "", true)?
+    }
+}

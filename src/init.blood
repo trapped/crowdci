@@ -1,0 +1,37 @@
+namespace crowdci
+
+/// Construct the least-privileged starter pool from the same types that read
+/// the files. A new directory makes a repeated init incapable of key rotation.
+pub fn initialize(dir: str, repo: str) -> str needs { std.sys.Fs, std.sys.Random } fails { Problem } {
+    ensure(valid_path(dir), "init needs a new, absolute directory")?
+    ensure(valid_repo(repo), "expected OWNER/REPOSITORY")?
+    let platform: Platform = match host_platform()? {
+        .Amd64 => .Amd64
+        .MacArm64 | .Arm64 => .Arm64
+    }
+    let label = if platform == .Amd64 { "crowdci-x64" } else { "crowdci-arm64" }
+    let token = "$dir/agent.token"
+    let c = ControllerConfig {
+        state: "$dir/controller-state", github_token_file: "$dir/github.token",
+        repositories: [repo.clone()],
+        pools: [Pool { label: label.clone(), platform, mode: .Plain }],
+        agents: [Node { id: "local", token_file: token.clone(), pools: [label.clone()] }]
+    }
+    let a = AgentConfig {
+        state: "$dir/agent-state", token_file: token.clone(), controller: "http://127.0.0.1:8787",
+        min_free_mb: 1024, min_disk_mb: 4096,
+        executor: .Docker(DockerConfig { runner: Budget { cpu_millis: 1500, memory_mb: 2048 } })
+    }
+    c.validate()?
+    a.validate()?
+    std.sys.Fs.create_dir_mode(dir, 0o700) ?? fail problem("init requires a new directory in an existing parent")
+    check_dir(dir)?
+    let controller_file: Config = .Controller(move c)
+    let agent_file: Config = .Agent(move a)
+    let body = std.json.encode_pretty(controller_file)
+    let spec = std.json.encode_pretty(agent_file)
+    std.sys.Fs.write_durable("$dir/controller.json", "$body\n", .Stable) ?? fail problem("cannot write controller configuration")
+    std.sys.Fs.write_durable("$dir/agent.json", "$spec\n", .Stable) ?? fail problem("cannot write agent configuration")
+    keygen(token)?
+    label
+}

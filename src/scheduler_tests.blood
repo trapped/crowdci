@@ -1,0 +1,111 @@
+namespace crowdci
+
+fn lab_pool() -> Pool { Pool { label: "lab-plain", platform: .Arm64, mode: .Plain } }
+
+fn lab_node(name: str) -> Node {
+    Node { id: name.clone(), token_file: "/tmp/$name.token", pools: ["lab-plain"] }
+}
+
+fn lab_config() -> ControllerConfig {
+    ControllerConfig {
+        state: "/tmp/lab", github_token_file: "/tmp/gh.token", repositories: ["example/project"],
+        pools: [lab_pool()], agents: [lab_node("one"), lab_node("two")]
+    }
+}
+
+fn lab_offer(id: str) -> Offer {
+    Offer { timeout_minutes: 35, instance: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", engine: Engine { id: id.clone(), platform: .Arm64 }, hardware: lab_hardware(), capacity: lab_capacity(), availability: .Ready }
+}
+
+fn lab_seen(id: str) -> Seen { Seen { offer: .Some(lab_offer(id)), at: 100 } }
+
+fn lab_ticket() -> Ticket {
+    Ticket { id: "0123456789abcdef0123456789abcdef", engine: lab_offer("a").engine, pool: lab_pool(), deadline: 1200 }
+}
+
+fn lab_reservation() -> Reservation {
+    Reservation {
+        instance: lab_offer("a").instance, agent: "one", repo: "example/project", job: 11,
+        ticket: lab_ticket(), registration: .Creating
+    }
+}
+
+fn lab_job(job: u64) -> Candidate {
+    Candidate { repo: "example/project", job, pool: lab_pool(), queued_at: "2026-01-01T12:00:00Z" }
+}
+
+test "equal priority rotates and stale, paused or incompatible agents cannot reserve work" {
+    let c = lab_config()
+    let j = Journal { version: 1, reservations: [] }
+    let peers: Vec<Seen> = [lab_seen("a"), lab_seen("b")]
+    let queue: Vec<Snapshot> = [Snapshot { at: 90, jobs: [lab_job(11)] }]
+    assert choose(c, peers, j, queue, 0, 100).is_some()
+    assert choose(c, peers, j, queue, 1, 100).is_none()
+    peers[0].last_grant = 99
+    assert choose(c, peers, j, queue, 1, 100).is_some()
+    c.agents[0].priority = 200
+    assert choose(c, peers, j, queue, 0, 100).is_some()
+    peers[0].at = 69
+    assert choose(c, peers, j, queue, 1, 100).is_some()
+    peers[0] = lab_seen("a")
+    let o = lab_offer("a")
+    o.availability = .Paused
+    peers[0].offer = .Some(o.clone())
+    assert choose(c, peers, j, queue, 1, 100).is_some()
+    o.availability = .Ready
+    o.engine.platform = .Amd64
+    peers[0].offer = .Some(o.clone())
+    assert choose(c, peers, j, queue, 1, 100).is_some()
+    assert choose(c, peers, j, queue, 1, 131).is_none()
+    peers[1].at = 300
+    assert choose(c, peers, j, queue, 1, 300).is_none()
+}
+
+test "active lease reserves an engine and outstanding demand even past deadline" {
+    let cfg = lab_config()
+    let j = Journal { version: 1, reservations: [lab_reservation()] }
+    j.validate(cfg)?
+    let peers: Vec<Seen> = [lab_seen("a"), lab_seen("b")]
+    peers[1].at = 3000
+    let queues: Vec<Snapshot> = [Snapshot { at: 3000, jobs: [lab_job(11)] }]
+    assert choose(cfg, peers, j, queues, 1, 3000).is_none()
+    queues[0].jobs.push(lab_job(12))
+    assert choose(cfg, peers, j, queues, 1, 3000) is .Some(job) && job.job == 12
+    queues[0].running.push(lab_ticket().name())
+    assert choose(cfg, peers, j, queues, 1, 3000) is .Some(job) && job.job == 11
+    peers[1].offer = .Some(lab_offer("a"))
+    assert choose(cfg, peers, j, queues, 1, 3000).is_none()
+}
+
+test "duplicate reservations, corrupt state and removed enrollment fail closed" {
+    let cfg = lab_config()
+    let j = Journal { version: 1, reservations: [lab_reservation()] }
+    let copy = std.json.decode<Journal>(std.json.encode(j))?
+    copy.validate(cfg)?
+    j.reservations.push(lab_reservation())
+    assert (try j.validate(cfg)).is_err()
+    j.reservations = [lab_reservation()]
+    j.reservations[0].registration = .Issued(0)
+    assert (try j.validate(cfg)).is_err()
+    j.reservations[0].registration = .Issued(2)
+    j.reservations[0].ticket.id = "../bad"
+    assert (try j.validate(cfg)).is_err()
+    cfg.repositories = ["example/other"]
+    assert (try copy.validate(cfg)).is_err()
+}
+
+test "invalid enrollment never reaches a queue scan" {
+    let c = lab_config()
+    c.validate()?
+    c.agents[1].token_file = c.agents[0].token_file.clone()
+    assert (try c.validate()).is_err()
+    c = lab_config()
+    c.repositories.push("EXAMPLE/Project")
+    assert (try c.validate()).is_err()
+    for name in ["../repo", "a/..", "x/y/z", "/r", "x/q?b", "x/r#foo", "a/é"] {
+        assert !valid_repo(name)
+    }
+    for name in ["self-hosted", "ubuntu-latest", "windows-2025", "x64", "Arm64", "macos-26"] {
+        assert !valid_label(name)
+    }
+}

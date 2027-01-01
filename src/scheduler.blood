@@ -1,0 +1,203 @@
+namespace crowdci
+
+/// One physical Docker engine can back only one active lease, even if an
+/// operator accidentally starts two identities against the same socket.
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Engine {
+    id: str
+    platform: Platform
+}
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum Availability { Ready, Warming, Loaded, LowMemory, LowDisk, ActiveUser, Paused, Unavailable }
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Offer {
+    instance: str
+    timeout_minutes: u64
+    engine: Engine
+    hardware: Hardware
+    capacity: Capacity
+    availability: Availability
+}
+
+pub struct Seen {
+    offer: Option<Offer> = .None
+    at: u64 = 0
+    last_grant: u64 = 0
+}
+
+pub struct Candidate {
+    repo: str
+    job: u64
+    pool: Pool
+    queued_at: str
+}
+
+pub struct Snapshot {
+    at: u64 = 0
+    jobs: Vec<Candidate> = []
+    running: Vec<str> = []
+    blocked: Vec<str> = []
+}
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Ticket {
+    id: str
+    engine: Engine
+    pool: Pool
+    deadline: u64
+}
+
+pub fn Ticket.name(t: Ticket) -> str { "crowdci-${t.id}" }
+
+pub fn Ticket.valid(t: Ticket) -> bool {
+    valid_id(t.id) && valid_name(t.engine.id) && t.deadline > 0
+        && valid_label(t.pool.label) && t.pool.platform == t.engine.platform
+        && (try t.pool.requires_hw.validate(t.pool.platform, t.pool.mode)).is_ok()
+}
+
+/// Persist the reservation *before* POSTing to GitHub. An interrupted create
+/// has no known runner ID and can only be reconciled by its exact random name.
+@derive(Copy, Eq, std.Json)
+@std.Json(tag: "phase", rename_all: "snake_case", deny_unknown_fields)
+pub enum Registration {
+    Creating
+    Issued { runner_id: u64 }
+}
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Reservation {
+    instance: str
+    agent: str
+    repo: str
+    job: u64
+    ticket: Ticket
+    registration: Registration
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Journal {
+    version: u64
+    reservations: Vec<Reservation>
+    completed: Vec<Completion> = []
+}
+
+pub fn Journal.validate(j: Journal, cfg: ControllerConfig) fails { Problem } {
+    ensure(j.version == 1, "unsupported journal version")?
+    let agents = Set.new<str>()
+    let engines = Set.new<str>()
+    let ids = Set.new<str>()
+    let completed = Set.new<str>()
+    for record in j.completed {
+        ensure(valid_id(record.receipt.id) && valid_name(record.receipt.engine.id) && valid_name(record.agent)
+            && completed.insert(record.agent.clone()), "invalid completion record")?
+    }
+    for r in j.reservations {
+        ensure(valid_id(r.instance) && r.ticket.valid() && r.job > 0 && valid_repo(r.repo) && valid_name(r.agent),
+            "invalid recovery identity")?
+        if r.registration is .Issued(id) { ensure(id > 0, "invalid registered runner")? }
+        ensure(agents.insert(r.agent.clone()) && ids.insert(r.ticket.id.clone()) && engines.insert(r.ticket.engine.id.clone()),
+            "duplicate reservation, agent or engine")?
+        ensure(cfg.repositories.contains(r.repo) && cfg.agents.any({ node => node.id == r.agent }),
+            "restore the original enrollment and drain its outstanding leases first")?
+    }
+}
+
+pub fn Journal.by_agent(j: Journal, id: str) -> Option<Reservation> {
+    for r in j.reservations {
+        if r.agent == id { return .Some(r.clone()) }
+    }
+    .None
+}
+
+pub fn Journal.occupied(j: Journal, id: str, engine: str) -> bool {
+    for r in j.reservations {
+        if r.agent == id || r.ticket.engine.id == engine { return true }
+    }
+    false
+}
+
+pub fn fresh(at: u64, now_s: u64, age: u64) -> bool {
+    at != 0 && at <= now_s && now_s - at <= age
+}
+
+pub fn eligible(node: Node, seen: Seen, journal: Journal, pool: Pool, at: u64, minutes: u64) -> bool {
+    let .Some(o) = seen.offer else { return false }
+    fresh(seen.at, at, 30) && o.availability == .Ready && o.fit(pool, minutes) == .Compatible
+        && node.pools.any({ label => lower(label) == lower(pool.label) })
+        && !journal.occupied(node.id, o.engine.id)
+}
+
+/// Prefer the configured tier, then the least recently served compatible
+/// device. A disconnected device loses priority after 30 seconds. Its
+/// *active* lease never expires on the strength of a missing heartbeat.
+pub fn winner(cfg: ControllerConfig, seen: Vec<Seen>, journal: Journal, pool: Pool, at: u64) -> Option<u64> {
+    let best: Option<u64> = .None
+    for i in 0..cfg.agents.len() {
+        let node = cfg.agents[i]
+        if !eligible(node, seen[i], journal, pool, at, cfg.timeout_minutes) { continue }
+        if best is .Some(k) {
+            let priority = cfg.agents[k].priority
+            if node.priority < priority || (node.priority == priority && seen[i].last_grant >= seen[k].last_grant) { continue }
+        }
+        best = .Some(i)
+    }
+    best
+}
+
+pub fn reserved(j: Journal, job: Candidate, snapshot: Snapshot) -> bool {
+    for r in j.reservations {
+        // GitHub may have assigned a different compatible job. Once the
+        // runner is observed busy it no longer covers a queued candidate.
+        if r.repo == job.repo && r.job == job.job && !snapshot.running.contains(r.ticket.name()) { return true }
+    }
+    false
+}
+
+pub fn choose(cfg: ControllerConfig, seen: Vec<Seen>, journal: Journal, queues: Vec<Snapshot>, index: u64, at: u64) -> Option<Candidate> {
+    let chosen: Option<Candidate> = .None
+    for q in queues {
+        if !fresh(q.at, at, 2 * cfg.poll_seconds) { continue }
+        for job in q.jobs {
+            if reserved(journal, job, q) { continue }
+            if chosen is .Some(prev) {
+                if prev.queued_at < job.queued_at || (prev.queued_at == job.queued_at && prev.job <= job.job) { continue }
+            }
+            if winner(cfg, seen, journal, job.pool, at) == .Some(index) {
+                chosen = .Some(job.clone())
+            }
+        }
+    }
+    chosen
+}
+
+/// A retry never replays a JIT secret. Recovery requires the same daemon and
+/// a cleanup receipt for the active ticket, even if the response was lost.
+@derive(std.Json)
+@std.Json(tag: "action", rename_all: "snake_case", deny_unknown_fields)
+pub enum Decision {
+    Wait
+    Recover { ticket: Ticket }
+    Start { ticket: Ticket, jit: str }
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Completion {
+    agent: str
+    receipt: Receipt
+}
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Receipt {
+    id: str
+    engine: Engine
+}

@@ -1,0 +1,16 @@
+{
+  "role": "agent",
+  "config": {
+    "state": "/var/lib/crowdci/agent",
+    "token_file": "/etc/crowdci/board.token",
+    "controller": "https://ci.example.org",
+    "executor": {
+      "type": "docker",
+      "config": {
+        "runner": { "memory_mb": 2048, "cpu_millis": 1500 },
+        "builder": { "memory_mb": 2048, "cpu_millis": 1500 }
+      }
+    },
+    "min_disk_mb": 8192
+  }
+}

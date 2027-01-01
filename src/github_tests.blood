@@ -1,0 +1,109 @@
+namespace crowdci
+
+fn lab_api() -> GitHub { GitHub { token: std.Redacted.new("fake") } }
+
+fn private_stub() needs { http.ClientStubCtrl } {
+    http.ClientStubCtrl.on_get("/repos/example/project/actions/jobs/11", 200,
+        r#"{"id":11,"status":"queued","labels":["lab-plain"]}"#)
+    http.ClientStubCtrl.on_get("/repos/example/project", 200,
+        r#"{"full_name":"Example/Project","private":true,"visibility":"private","extra":3}"#)
+}
+
+test "scan checks both statuses, deduplicates runs, rejects forks and unsafe events" {
+    provide { http.Client.Stub(.empty()), std.sys.Host } {
+        private_stub()
+        http.ClientStubCtrl.on_get("/repos/example/project/actions/runs", 200,
+            r#"{"workflow_runs":[
+                {"id":1,"event":"push","created_at":"A","head_repository":{"full_name":"example/project"}},
+                {"id":2,"event":"pull_request","created_at":"A","head_repository":{"full_name":"fork/project"}},
+                {"id":3,"event":"pull_request_target","created_at":"A","head_repository":{"full_name":"example/project"}},
+                {"id":4,"event":"push","created_at":"A","head_repository":null}
+            ]}"#)
+        http.ClientStubCtrl.on_get("/repos/example/project/actions/runs/1/jobs", 200,
+            r#"{"jobs":[
+                {"id":5,"status":"queued","labels":["Linux","ARM64","lab-plain"]},
+                {"id":6,"status":"queued","labels":["ubuntu-latest"]},
+                {"id":7,"status":"in_progress","labels":[],"runner_name":"busy"}
+            ]}"#)
+        for id in [2u64, 3, 4] {
+            http.ClientStubCtrl.on_get("/repos/example/project/actions/runs/$id/jobs", 200,
+                r#"{"jobs":[{"id":77,"status":"queued","labels":["ubuntu-latest"]}]}"#)
+        }
+        let q = scan(lab_api(), "example/project", [lab_pool()])?
+        assert q.jobs.len() == 1 && q.jobs[0].job == 5 && q.running.contains("busy")
+        let requests = http.ClientStubCtrl.requests()
+        assert requests.len() == 7 && requests[1].url.contains("status=queued") && requests[6].url.contains("status=in_progress")
+    }
+}
+
+test "public or redirected repositories cannot receive even one registration" {
+    for status in [200u16, 301u16, 404u16, 429u16] {
+        provide { http.Client.Stub(.empty()) } {
+            http.ClientStubCtrl.on_get("/repos/example/project", status,
+                r#"{"full_name":"example/project","private":false,"visibility":"public"}"#)
+            assert (try register(lab_api(), lab_reservation(), lab_pool())).is_err()
+            assert http.ClientStubCtrl.request_count() == 1
+        }
+    }
+}
+
+test "jit is rechecked and accidental wrong names cannot be deleted" {
+    provide { http.Client.Stub(.empty()) } {
+        private_stub()
+        http.ClientStubCtrl.on_post("/repos/example/project/actions/runners/generate-jitconfig", 201,
+            r#"{"runner":{"id":17,"name":"crowdci-0123456789abcdef0123456789abcdef"},"encoded_jit_config":"YWJjZA=="}"#)
+        let r = lab_reservation()
+        let (id, jit) = register(lab_api(), r, lab_pool())?
+        assert id == 17 && jit == "YWJjZA=="
+        r.registration = .Issued(id)
+        http.ClientStubCtrl.on_get("/repos/example/project/actions/runners", 200,
+            r#"{"runners":[{"name":"unrelated","id":17}]}"#)
+        assert (try unregister(lab_api(), r)).is_err()
+        assert http.ClientStubCtrl.request_count() == 4
+    }
+}
+
+test "lost JIT reply recovers by exact name and handles already removed runner" {
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_get("/repos/example/project/actions/runners", 200,
+            r#"{"runners":[{"name":"foreign","id":22},{"name":"crowdci-0123456789abcdef0123456789abcdef","id":23}]}"#)
+        http.ClientStubCtrl.on_delete("/repos/example/project/actions/runners/23", 404, "")
+        unregister(lab_api(), lab_reservation())?
+        assert http.ClientStubCtrl.request_count() == 2
+    }
+}
+
+test "generic selectors and matching untrusted jobs block an otherwise eligible pool" {
+    for selector in ["self-hosted", "lab-plain"] {
+        provide { http.Client.Stub(.empty()), std.sys.Host } {
+            private_stub()
+            http.ClientStubCtrl.on_get("/repos/example/project/actions/runs", 200,
+                r#"{"workflow_runs":[
+                    {"id":1,"event":"push","created_at":"A","head_repository":{"full_name":"example/project"}},
+                    {"id":2,"event":"pull_request","created_at":"B","head_repository":{"full_name":"fork/project"}}
+                ]}"#)
+            http.ClientStubCtrl.on_get("/repos/example/project/actions/runs/1/jobs", 200,
+                r#"{"jobs":[{"id":11,"status":"queued","labels":["lab-plain"]}]}"#)
+            let other = Jobs { jobs: [Job { id: 12, status: "queued", labels: [selector.clone()] }] }
+            http.ClientStubCtrl.on_get("/repos/example/project/actions/runs/2/jobs", 200, std.json.encode(other))
+            let q = scan(lab_api(), "example/project", [lab_pool()])?
+            assert q.jobs.is_empty() && q.blocked.contains("lab-plain")
+        }
+    }
+}
+
+test "a cancelled job is never registered and 429 always imposes a cooldown" {
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_get("/repos/example/project", 200,
+            r#"{"full_name":"example/project","private":true,"visibility":"private"}"#)
+        http.ClientStubCtrl.on_get("/repos/example/project/actions/jobs/11", 200,
+            r#"{"id":11,"status":"completed","labels":["lab-plain"]}"#)
+        assert (try register(lab_api(), lab_reservation(), lab_pool())).is_err()
+        assert http.ClientStubCtrl.request_count() == 2
+    }
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_get("/repos/example/project", 429, "")
+        let result = try verify_private(lab_api(), "example/project")
+        assert result is .Err(e) && e.retry_seconds >= 60
+    }
+}

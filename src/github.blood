@@ -1,0 +1,199 @@
+namespace crowdci
+
+/// Only this adapter receives the repository administration credential.
+/// Never follow redirects, including repository moves.
+pub struct GitHub { token: std.Redacted<str> }
+
+priv fn request(api: GitHub, method: http.Method, repo: str, suffix: str, body: str)
+    -> http.ClientResponse needs { http.Client } fails { Problem } {
+    ensure(valid_repo(repo), "invalid repository name")?
+    let req = try {
+        http.ClientRequest.new(method, "https://api.github.com/repos/$repo$suffix")
+            .with_header("User-Agent", "CrowdCI")?
+            .with_header("Accept", "application/vnd.github+json")?
+            .with_header("X-GitHub-Api-Version", "2026-03-10")?
+            .with_bearer(api.token.expose())?
+            .with_timeout(http.ClientTimeout { connect_ms: 5000, total_ms: 15000 })
+            .with_max_response_bytes(8 * 1024 * 1024)
+    } catch { _ => fail problem("invalid GitHub request header") }
+    if method == .Post { req = req.with_json_body(body) }
+    let response = http.Client.execute(req) ?? fail problem("GitHub transport failed")
+    if response.status == 429 || (response.status == 403 &&
+        (response.header("x-ratelimit-remaining") == .Some("0") || response.header("retry-after").is_some())) {
+        let delay = std.num.parse_u64(response.header("retry-after") ?? "300") ?? 300
+        fail Problem { message: "rate limited by GitHub", retry_seconds: std.num.clamp(delay, 60u64, 3600u64) }
+    }
+    if !response.is_ok() && !(method == .Delete && response.status == 404) {
+        fail problem("GitHub returned HTTP ${response.status}")
+    }
+    response
+}
+
+priv fn get<T: std.Json>(api: GitHub, repo: str, suffix: str) -> T
+    needs { http.Client } fails { Problem } {
+    request(api, .Get, repo, suffix, "")?.json<T>() ?? fail problem("invalid GitHub response")
+}
+
+@derive(std.Json)
+priv struct Repository { full_name: str, private: bool, visibility: str }
+
+pub fn verify_private(api: GitHub, repo: str) needs { http.Client } fails { Problem } {
+    let details = get<Repository>(api, repo, "")?
+    ensure(details.private && details.visibility == "private" && lower(details.full_name) == lower(repo),
+        "refusing a public, internal or mismatched repository")?
+}
+
+@derive(std.Json)
+priv struct Origin { full_name: str }
+
+@derive(std.Json)
+priv struct Workflow {
+    id: u64
+    event: str
+    created_at: str
+    head_repository: Option<Origin>
+}
+
+@derive(std.Json)
+priv struct Runs { workflow_runs: Vec<Workflow>, total_count: u64 = 0 }
+
+@derive(std.Json)
+priv struct Job {
+    id: u64
+    status: str
+    labels: Vec<str>
+    runner_name: Option<str> = .None
+}
+
+@derive(std.Json)
+priv struct Jobs { jobs: Vec<Job>, total_count: u64 = 0 }
+
+priv fn trusted(repo: str, run: Workflow) -> bool {
+    let .Some(head) = run.head_repository else { return false }
+    if run.id == 0 || lower(head.full_name) != lower(repo) { return false }
+    match run.event {
+        "push" | "pull_request" | "workflow_dispatch" | "schedule" | "release" => true
+        _ => false
+    }
+}
+
+pub fn scan(api: GitHub, repo: str, pools: Vec<Pool>) -> Snapshot
+    needs { http.Client, std.sys.Clock } fails { Problem } {
+    verify_private(api, repo)?
+    let result = Snapshot {}
+    let visited = Set.new<u64>()
+    let jobs = Set.new<u64>()
+    let pages: u64 = 0
+    for status in ["queued", "in_progress"] {
+        let runs = get<Runs>(api, repo, "/actions/runs?status=$status&per_page=100")?
+        ensure(runs.total_count <= 100, "too many active workflows for a complete scan")?
+        for run in runs.workflow_runs {
+            if run.id == 0 || !visited.insert(run.id) { continue }
+            let allowed = trusted(repo, run)
+            for page in 1u64..=10 {
+                pages += 1
+                ensure(pages <= 40, "repository scan exceeded request budget")?
+                let tasks = get<Jobs>(api, repo, "/actions/runs/${run.id}/jobs?filter=latest&per_page=100&page=$page")?
+                ensure(tasks.total_count <= 1000, "too many jobs for a complete scan")?
+                for job in tasks.jobs {
+                    if job.status == "in_progress" && job.runner_name is .Some(name) {
+                        result.running.push(name.clone())
+                    }
+                    if job.id == 0 || job.status != "queued" || !jobs.insert(job.id) { continue }
+                    for pool in pools {
+                        // GitHub, not the controller, chooses the actual job.
+                        // A queued generic selector or untrusted workflow could
+                        // claim this runner even when a trusted job is waiting.
+                        if !pool.can_take(job.labels) { continue }
+                        if allowed && pool.matches(job.labels) {
+                            result.jobs.push(Candidate {
+                                repo: repo.clone(), job: job.id, pool: pool.clone(), queued_at: run.created_at.clone()
+                            })
+                        } else if !result.blocked.contains(pool.label) {
+                            result.blocked.push(pool.label.clone())
+                        }
+                    }
+                }
+                if tasks.jobs.len() < 100 { break }
+            }
+        }
+    }
+    let blocked = result.blocked.clone()
+    result.jobs = result.jobs.filter({ j => !blocked.contains(j.pool.label) })
+    result.at = now()
+    result
+}
+
+@derive(std.Json)
+priv struct Register {
+    name: str
+    runner_group_id: u64 = 1
+    labels: Vec<str>
+    work_folder: str = "_work"
+}
+
+@derive(std.Json)
+priv struct Runner { id: u64, name: str }
+
+@derive(std.Json)
+priv struct Jit { runner: Runner, encoded_jit_config: str }
+
+pub fn valid_jit(s: str) -> bool {
+    if s.is_empty() || s.len() > 98304 { return false }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if !(c >= 65 && c <= 90 || c >= 97 && c <= 122 || c >= 48 && c <= 57
+            || c == 43 || c == 47 || c == 61 || c == 45 || c == 95) { return false }
+    }
+    true
+}
+
+pub fn register(api: GitHub, reservation: Reservation, pool: Pool)
+    -> (u64, str) needs { http.Client } fails { Problem } {
+    let ticket = reservation.ticket
+    ensure(ticket.valid() && ticket.pool == pool
+        && reservation.registration == .Creating && valid_label(pool.label), "invalid registration")?
+    verify_private(api, reservation.repo)?
+    let job = get<Job>(api, reservation.repo, "/actions/jobs/${reservation.job}")?
+    ensure(job.id == reservation.job && job.status == "queued" && pool.matches(job.labels),
+        "job is no longer queued for this pool")?
+    let data = Register {
+        name: ticket.name()
+        labels: pool.labels()
+    }
+    let resp = request(api, .Post, reservation.repo, "/actions/runners/generate-jitconfig", std.json.encode(data))?
+    let jit = resp.json<Jit>() ?? fail problem("invalid GitHub JIT response")
+    ensure(jit.runner.id != 0 && jit.runner.name == data.name && valid_jit(jit.encoded_jit_config),
+        "GitHub returned an inconsistent JIT registration")?
+    (jit.runner.id, jit.encoded_jit_config.clone())
+}
+
+@derive(std.Json)
+priv struct Runners { runners: Vec<Runner> }
+
+pub fn verify_access(api: GitHub, repo: str, pools: Vec<Pool>) needs { http.Client, std.sys.Clock } fails { Problem } {
+    let _ = scan(api, repo, pools)?
+    let _ = get<Runners>(api, repo, "/actions/runners?per_page=1")?
+}
+
+/// The runner may have removed itself. Match a surviving registration by
+/// name and (when known) ID, never by ID alone or by a resource prefix.
+pub fn unregister(api: GitHub, r: Reservation) needs { http.Client } fails { Problem } {
+    ensure(r.ticket.valid(), "invalid registration identity")?
+    let name = r.ticket.name()
+    for page in 1u64..=10 {
+        let result = get<Runners>(api, r.repo, "/actions/runners?per_page=100&page=$page")?
+        for item in result.runners {
+            if r.registration is .Issued(id) && item.id == id && item.name != name {
+                fail problem("runner ID belongs to another registration")
+            }
+            if item.name != name { continue }
+            ensure(item.id > 0, "missing runner ID")?
+            if r.registration is .Issued(id) { ensure(id == item.id, "runner name belongs to another registration")? }
+            let _ = request(api, .Delete, r.repo, "/actions/runners/${item.id}", "")?
+            return
+        }
+        if result.runners.len() < 100 { return }
+    }
+    fail problem("runner cleanup exceeded page limit")
+}

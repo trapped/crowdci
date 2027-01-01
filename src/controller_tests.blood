@@ -1,0 +1,103 @@
+namespace crowdci
+
+fn test_controller() -> Controller {
+    let c = lab_config()
+    Controller {
+        cfg: c, api: lab_api(), keys: [], seen: [Seen {}, Seen {}],
+        journal: Journal { version: 1, reservations: [] }
+    }
+}
+
+test "a poll that races with completion cannot resurrect a candidate" {
+    provide { Feed(["example/project"]) } {
+        let q = Snapshot { at: 1, jobs: [lab_job(11), lab_job(12)] }
+        let epoch = QueueFeed.begin(0)
+        QueueFeed.update(0, epoch, q)
+        QueueFeed.fence("example/project", 11)
+        QueueFeed.update(0, epoch, q)
+        let result = QueueFeed.snapshot()
+        assert result[0].jobs.len() == 1 && result[0].jobs[0].job == 12
+    }
+}
+
+test "create before deliver, no JIT replay, and idempotent cleanup" {
+    provide { std.sys.Host, http.Client.Stub(.empty()), Feed(["example/project"]) } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { tmp.close() ?? () }
+        let ctl = test_controller()
+        ctl.cfg.state = tmp.path().clone()
+        let q = Snapshot { at: now(), jobs: [lab_job(11)] }
+        QueueFeed.update(0, QueueFeed.begin(0), q)
+        private_stub()
+        provide { std.sys.Random.Fixed } {
+            let uid = random_hex(16)?
+            let jit = "ZXhhbXBsZQ=="
+            let response = Jit { runner: Runner { id: 123, name: "crowdci-$uid" }, encoded_jit_config: jit.clone() }
+            http.ClientStubCtrl.on_post("/repos/example/project/actions/runners/generate-jitconfig", 201, std.json.encode(response))
+            let first = claim(mut ctl, 0, lab_offer("alpha"))?
+            assert first is .Start { ticket, .. } && ticket.id == uid
+            let stored = std.sys.Fs.read_text(tmp.join("fleet.json")?)?
+            assert !stored.contains(jit) && !stored.contains("fake")
+            ctl.journal = std.json.decode<Journal>(stored)?
+            assert ctl.journal.reservations[0].registration == .Issued(123)
+            assert claim(mut ctl, 0, lab_offer("alpha"))? is .Recover(_)
+            assert claim(mut ctl, 1, lab_offer("beta"))? is .Wait
+            assert (try claim(mut ctl, 0, lab_offer("other"))).is_err()
+            let copy = lab_offer("alpha")
+            copy.instance = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+            assert (try claim(mut ctl, 0, copy)).is_err()
+            assert http.ClientStubCtrl.request_count() == 3
+            let receipt = Receipt { id: uid, engine: lab_offer("alpha").engine }
+            assert (try finish(mut ctl, 0, receipt)).is_err()
+            assert ctl.journal.reservations.len() == 1
+            http.ClientStubCtrl.on_get("/repos/example/project/actions/runners", 200, r#"{"runners":[]}"#)
+            finish(mut ctl, 0, receipt)?
+            ctl.journal = std.json.decode<Journal>(std.sys.Fs.read_text(tmp.join("fleet.json")?)?)?
+            assert (try finish(mut ctl, 1, receipt)).is_err()
+            finish(mut ctl, 0, receipt)?
+            assert ctl.journal.reservations.is_empty() && QueueFeed.snapshot()[0].jobs.is_empty()
+        }
+    }
+}
+
+test "ambiguous create retains a recoverable pre-registration reservation" {
+    provide { std.sys.Host, http.Client.Stub(.empty()), Feed(["example/project"]) } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { tmp.close() ?? () }
+        let ctl = test_controller()
+        ctl.cfg.state = tmp.path().clone()
+        private_stub()
+        QueueFeed.update(0, QueueFeed.begin(0), Snapshot { at: now(), jobs: [lab_job(11)] })
+        assert (try claim(mut ctl, 0, lab_offer("alpha"))).is_err()
+        let stored = std.sys.Fs.read_text(tmp.join("fleet.json")?)?
+        ctl.journal = std.json.decode<Journal>(stored)?
+        assert ctl.journal.reservations[0].registration == .Creating
+        assert claim(mut ctl, 0, lab_offer("alpha"))? is .Recover(_)
+    }
+}
+
+test "failed journal update stops issuance before any external side effect" {
+    provide { std.sys.Host, http.Client.Stub(.empty()), Feed(["example/project"]) } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { tmp.close() ?? () }
+        let ctl = test_controller()
+        ctl.cfg.state = tmp.join("missing")?
+        QueueFeed.update(0, QueueFeed.begin(0), Snapshot { at: now(), jobs: [lab_job(11)] })
+        assert (try claim(mut ctl, 0, lab_offer("alpha"))).is_err()
+        assert ctl.poisoned && http.ClientStubCtrl.request_count() == 0
+    }
+}
+
+test "an agent cannot enable privileged work or inflate its time limit remotely" {
+    let t = lab_ticket()
+    let o = lab_offer("a")
+    validate_start(t, o, 100, 35, "ZXhhbXBsZQ==")?
+    t.pool.mode = .Docker
+    assert (try validate_start(t, o, 100, 35, "ZXhhbXBsZQ==")).is_err()
+    t.pool.mode = .Plain
+    assert (try validate_start(t, o, 1200, 35, "ZXhhbXBsZQ==")).is_err()
+    assert (try validate_start(t, o, 100, 1, "ZXhhbXBsZQ==")).is_err()
+    assert (try validate_start(t, o, 100, 35, "bad\nvalue")).is_err()
+    o.availability = .Loaded
+    assert (try validate_start(t, o, 100, 35, "ZXhhbXBsZQ==")).is_err()
+}

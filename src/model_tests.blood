@@ -1,0 +1,26 @@
+namespace crowdci
+
+test "labels require one exact compatible pool" {
+    let p = Pool { label: "lab-plain", platform: .Arm64, mode: .Plain }
+    assert p.matches(["lab-plain"])
+    assert p.matches(["Linux", "self-hosted", "ARM64", "LAB-PLAIN"])
+    assert !p.matches(["self-hosted"])
+    assert !p.matches(["lab-plain", "lab-docker"])
+    assert !p.matches(["lab-plain", "x64"])
+    assert !p.matches(["lab-plain", "lab-plain"])
+}
+
+test "strict platform and mode names" {
+    let p = std.json.decode<Pool>(r#"{"label":"lab","mode":"plain","platform":"linux/arm64"}"#)?
+    assert p.platform == .Arm64 && p.mode == .Plain
+    assert (try std.json.decode<Pool>(r#"{"label":"x","mode":"plain","platform":"linux/arm64","extra":1}"#)).is_err()
+    assert (try std.json.decode<Pool>(r#"{"label":"x","mode":"plain","mode":"docker","platform":"linux/arm64"}"#)).is_err()
+}
+
+test "controller origin is a bare authority and never cleartext off loopback" {
+    assert valid_origin("http://127.0.0.1:8787")
+    assert valid_origin("https://example.org")
+    for s in ["", "http://example.org", "https://a@b", "https://", "https://a/", "https://a:0", "https://a:65536", "http://127.0.0.1.evil", "https://a?b", "https://a#b", "https://a:abc", "https://a..b"] {
+        assert !valid_origin(s)
+    }
+}

@@ -1,0 +1,9 @@
+namespace crowdci
+
+test "native archive check rejects tampering before extraction" {
+    let (_, hash) = native_asset(.MacArm64)
+    assert (try check_digest(b"not an archive", hash)).is_err()
+    let cmd = native_command("/tmp/scratch", "ephemeral", 15)
+    assert cmd.timeout_ns == 15000000000 && cmd.args.is_empty() && cmd.env.is_some()
+    assert cmd.stdout is .Null && cmd.stderr is .Null
+}

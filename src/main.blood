@@ -1,0 +1,101 @@
+namespace crowdci
+
+pub const VERSION: str = "1.0.0"
+
+pub fn say(text: str) needs { std.sys.Stdio } fails { Problem } {
+    std.sys.Stdio.write_out("$text\n") ?? fail problem("cannot write output")
+}
+
+pub fn show_json<T: std.Json>(value: T) needs { std.sys.Stdio } fails { Problem } {
+    say(std.json.encode(value))?
+}
+
+priv fn help() -> str {
+    "CrowdCI $VERSION  ·  GitHub Actions on idle machines\n\nUsage: crowdci COMMAND [PATH]\n\n  init DIR OWNER/REPO  Create a local controller and plain Docker agent\n  hardware [DIR]   Inspect CPU, memory, disk and GPU capabilities\n  keygen FILE      Write a fresh agent token without overwriting\n  check CONFIG     Validate a controller or agent configuration\n  doctor CONFIG    Test credentials, platform and service access\n  run CONFIG       Start the configured service in the foreground\n  health CONFIG    Check the service lock and recent progress\n  status CONFIG    Show the latest local service snapshot as JSON\n  pause CONFIG     Drain current work and stop accepting new work\n  resume CONFIG    Allow new work again\n  version          Show the installed version"
+}
+
+pub fn dispatch(args: Vec<str>) -> u8 needs {
+    std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Net, std.sys.Poll,
+    std.sys.Process, std.sys.Signals, std.sys.Random, std.sys.Unix,
+    Posix, Mac, std.os.Libc, http.Client, std.tasks.Tasks
+} fails { Problem } {
+    if args.is_empty() || (args.len() == 1 && (args[0] == "help" || args[0] == "--help" || args[0] == "-h")) {
+        say(help())?
+        return 0
+    }
+    let cmd = args[0]
+    if args.len() == 1 && (cmd == "version" || cmd == "--version") {
+        say("crowdci $VERSION")?
+        return 0
+    }
+    if cmd == "init" && args.len() == 3 {
+        let label = initialize(args[1], args[2])?
+        say("Created controller.json, agent.json and agent.token. Supply github.token (0600) privately, then run doctor. Workflow label: $label")?
+        return 0
+    }
+    if cmd == "hardware" && args.len() <= 2 {
+        let path = args.get(1) ?? "."
+        show_json(inventory(path)?)?
+        return 0
+    }
+    ensure(args.len() == 2, "expected COMMAND PATH (see crowdci help)")?
+    let path = args[1]
+    if cmd == "keygen" {
+        keygen(path)?
+        say("Created private agent token")?
+        return 0
+    }
+    let cfg = read_config(path)?
+    let dir = cfg.state()
+    match cmd {
+        "run" | "doctor" => match cfg {
+            .Controller(c) => {
+                if cmd == "run" {
+                    serve(c)?
+                } else {
+                    let token = read_secret(c.github_token_file, true)?
+                    let _ = agent_keys(c, token)?
+                    let api = GitHub { token }
+                    for repo in c.repositories { verify_access(api, repo, c.pools)? }
+                    say("Private repository access verified")?
+                }
+            }
+            .Agent(a) => {
+                let socket = match a.executor {
+                    .Docker(d) => d.socket.clone()
+                    .Native(_) => ""
+                }
+                provide { Daemon.Local(move socket) } { run_agent(a, cmd == "doctor")? }
+            }
+        }
+        "check" => say("Configuration valid")?
+        "health" => health(cfg)?
+        "status" => {
+            check_dir(dir)?
+            say(private_text("$dir/status.json", 1048576)?)?
+        }
+        "pause" | "resume" => {
+            set_pause(dir, cmd == "pause")?
+            say(if cmd == "pause" { "Paused. Active jobs will drain." } else { "Resumed" })?
+        }
+        _ => fail problem("unknown command (see crowdci help)")
+    }
+    0
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc, Posix, Mac, tls.awslc.Sys, tls.awslc.Live, http.DnsLookup } {
+        private_mask()
+        let args = std.os.args()
+        let config = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
+        provide { std.tasks.PoolTasks, http.ClientFetch(config) } {
+            match (try dispatch(args)) {
+                .Ok(code) => code
+                .Err(e) => {
+                    std.sys.Stdio.eprintln("crowdci: ${e.message}")
+                    1
+                }
+            }
+        }
+    }
+}

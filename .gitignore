@@ -1,0 +1,17 @@
+/.blood/
+/.build/
+/.cache/
+/.local/
+/bin/
+/dist/
+*.pem
+*.env
+.env*
+*.key
+*.token
+*.secret
+*.log
+*.local.json
+*.bundle
+.DS_Store
+__pycache__/
