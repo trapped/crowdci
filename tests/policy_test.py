@@ -1,9 +1,11 @@
 """Exercise negative cases so the publication guard cannot silently become a no-op."""
 from pathlib import Path
 import sys
+import tempfile
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+import package  # noqa: E402
 import policy  # noqa: E402
 
 
@@ -39,6 +41,26 @@ class PolicyTests(unittest.TestCase):
         ):
             with self.subTest(path=path), self.assertRaises(ValueError):
                 policy.check_tree([(mode, path, data)], current=False)
+
+    def test_only_the_tested_bytes_and_modes_enter_release_archives(self):
+        expected = {"platform/crowdci": (0o755, b"exe"), "platform/notices/LICENSE": (0o644, b"notice")}
+        with tempfile.TemporaryDirectory() as tmp:
+            first, second = Path(tmp) / "one", Path(tmp) / "two"
+            for path in (first, second):
+                package.write_archive(path, expected)
+                package.verify_archive(path, expected)
+            self.assertEqual(first.read_bytes(), second.read_bytes())
+            for wrong in (
+                {**expected, "additional": (0o600, b"secret")},
+                {**expected, "platform/crowdci": (0o755, b"alt")},
+                {**expected, "platform/crowdci": (0o644, b"exe")},
+                {"platform/crowdci": expected["platform/crowdci"]},
+            ):
+                with self.assertRaises(ValueError):
+                    package.verify_archive(first, wrong)
+            second.write_bytes(first.read_bytes()[:-3])
+            with self.assertRaises(EOFError):
+                package.verify_archive(second, expected)
 
     def test_metadata_and_personal_details(self):
         policy.check_identity("123+example@users.noreply.github.com")
