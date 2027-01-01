@@ -16,3 +16,24 @@ test "runner cannot inherit the host socket or elevated builder privileges" {
     assert runner.env[2].starts_with("DOCKER_HOST=tcp://crowdci-")
     assert !std.json.encode(builder).contains("JITCONFIG") && builder.healthcheck.is_some()
 }
+
+priv layer Daemon.Warning: Daemon {
+    fn call(method: str, path: str, body: str, timeout_s: u64) -> http.Reply fails { Problem } {
+        if method != "POST" || !path.starts_with("/containers/create?") {
+            fail problem("unsafe start after a warning")
+        }
+        let text = r#"{"Id":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","Warnings":["ignored resource ceiling"]}"#
+        let bytes = Vec.new<u8>()
+        for i in 0..text.len() { bytes.push(text.byte(i)) }
+        http.Reply { status: 201, headers: "", body: bytes }
+    }
+}
+
+test "a daemon warning stops execution before any start request" {
+    provide { Daemon.Warning } {
+        let t = lab_ticket()
+        let spec = container(t, Budget { cpu_millis: 1500, memory_mb: 2048 }, false, "example")
+        let res: Result<str, Problem> = try start(t, "runner", spec)
+        assert res is .Err(e) && e.message == "Docker returned a warning during worker creation"
+    }
+}

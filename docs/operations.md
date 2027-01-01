@@ -4,7 +4,7 @@
 
 Use the release matching the machine running the executable. CI builds on Ubuntu 24.04 (ARM64 and x86-64) and macOS 15 (Apple Silicon). Linux requires a compatible glibc. The controller needs a system CA bundle, local durable storage, accurate time and HTTPS access to GitHub. It can run without Docker.
 
-Docker agents talk directly to a local Unix socket. They inspect the daemon, verify worker platform and pull missing images by digest. No Docker CLI is required on the agent. Native agents use `/usr/bin/tar`, the host shell and the [official runner's dependencies](https://github.com/actions/runner/blob/main/docs/start/envlinux.md). macOS uses the system Metal and CoreGraphics frameworks and `vm_stat`. No Python, Blood installation or separate CrowdCI service binary is required at runtime.
+Docker agents talk directly to a local Unix socket. They check the worker platform and require CPU quota, memory, swap and PID limit support. They pull missing images by digest and refuse to start a worker when its creation returns a Docker warning. No Docker CLI is required on the agent. Native agents use `/usr/bin/tar`, the host shell and the [official runner's dependencies](https://github.com/actions/runner/blob/main/docs/start/envlinux.md). macOS uses the system Metal and CoreGraphics frameworks and `vm_stat`. No Python, Blood installation or separate CrowdCI service binary is required at runtime.
 
 The worker version is pinned in `src/native.blood` and image digests in `src/docker_api.blood`. Keep the installation current with [GitHub runner releases](https://github.com/actions/runner/releases). Treat an outdated or unsupported runner as an operational fault.
 
@@ -13,15 +13,27 @@ The worker version is pinned in `src/native.blood` and image digests in `src/doc
 1. On the controller, run `crowdci keygen /etc/crowdci/desktop.token` as the service account. Add the device ID, corresponding path, priority and permitted pool labels to `agents`. Generate a separate key for every device. Never clone the state directory.
 2. Transfer **only that device's token** over an authenticated channel to the agent account. Protect both copies with mode `0600` and check their ownership. The GitHub token stays on the controller.
 3. Validate the controller with `crowdci check /etc/crowdci/controller.json`. Pause, drain, restart with the updated configuration, then resume. Verify `crowdci health /etc/crowdci/controller.json` after the first complete scan.
-4. Configure the agent's controller URL and [executor](configuration.md#agents). For remote agents use a private HTTPS endpoint with a trusted certificate or an SSH tunnel to the controller's loopback socket. An example tunnel command is shown below. Limit the SSH account to the required forwarding destination and verify its host key.
-5. On the agent, run `crowdci hardware` and `crowdci doctor /etc/crowdci/agent.json`. Doctor obtains a read-only pool assessment and prepares the worker runtime. No JIT runner is requested. Start the service only after the report makes sense for the device.
+4. Use a private HTTPS endpoint with a trusted certificate or an SSH tunnel to the controller's loopback socket. An example tunnel command is shown below. Limit the SSH account to the required forwarding destination and verify its host key.
 
 ```sh
 ssh -NT -o ExitOnForwardFailure=yes -o ServerAliveInterval=30 \
   -o ServerAliveCountMax=3 -L 127.0.0.1:8787:127.0.0.1:8787 tunnel@controller.example.org
 ```
 
-Keep the tunnel supervised for unattended operation. Use `http://127.0.0.1:8787` as the agent origin with this forward.
+Keep the tunnel supervised for unattended operation. On the device, choose a **new absolute directory** and redirect the enrollment key into `join`. Use the verified HTTPS origin in place of the loopback address if you have a TLS proxy.
+
+```sh
+dir="$HOME/.crowdci"
+crowdci hardware
+crowdci join "$dir" http://127.0.0.1:8787 < device.token
+crowdci doctor "$dir/agent.json"
+```
+
+`join` authenticates before writing the private directory, agent configuration and key. It refuses to read a credential from a terminal or overwrite an existing installation. A secure transfer command can also pipe the key directly into `join`. Remove any temporary transfer copy after verification. Never pass a token as a command argument.
+
+The default is a single Docker worker with 1.5 CPUs and 2 GiB. Use `--socket PATH` for a different Unix socket and `--builder` to allow a privileged builder with the same additional limits. Use `--dedicated-native` alone for a dedicated non-root native account. Newly joined Macs wait for five minutes without input. Review [the idle thresholds and executor budget](configuration.md#agents) in `agent.json` for your device.
+
+`doctor` obtains a read-only pool assessment and prepares the worker runtime. Neither command starts a service or requests a JIT worker. Use `crowdci pause "$dir/agent.json"` before first startup to observe registration without accepting work. Start the service with `crowdci run "$dir/agent.json"`. Resume when ready.
 
 ## Services
 

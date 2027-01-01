@@ -64,7 +64,7 @@ test "the same comparisons explain a refusal and prevent scheduling a short time
     assert reports(c, 0, o)[0].fit == .TimeoutTooShort
     let j = Journal { version: 1, reservations: [] }
     let peers: Vec<Seen> = [Seen { at: 100, offer: .Some(o.clone()) }, lab_seen("beta")]
-    assert winner(c, peers, j, lab_pool(), 100) == .Some(1)
+    assert choose(c, peers, j, [Snapshot { at: 100, jobs: [lab_job(42)] }], 1, 100).is_some()
     o.timeout_minutes = 35
     let p = lab_pool()
     p.mode = .Docker

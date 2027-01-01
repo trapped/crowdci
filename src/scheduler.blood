@@ -128,28 +128,10 @@ pub fn fresh(at: u64, now_s: u64, age: u64) -> bool {
     at != 0 && at <= now_s && now_s - at <= age
 }
 
-pub fn eligible(node: Node, seen: Seen, journal: Journal, pool: Pool, at: u64, minutes: u64) -> bool {
+priv fn compatible(node: Node, seen: Seen, pool: Pool, minutes: u64) -> bool {
     let .Some(o) = seen.offer else { return false }
-    fresh(seen.at, at, 30) && o.availability == .Ready && o.fit(pool, minutes) == .Compatible
-        && node.pools.any({ label => lower(label) == lower(pool.label) })
-        && !journal.occupied(node.id, o.engine.id)
-}
-
-/// Prefer the configured tier, then the least recently served compatible
-/// device. A disconnected device loses priority after 30 seconds. Its
-/// *active* lease never expires on the strength of a missing heartbeat.
-pub fn winner(cfg: ControllerConfig, seen: Vec<Seen>, journal: Journal, pool: Pool, at: u64) -> Option<u64> {
-    let best: Option<u64> = .None
-    for i in 0..cfg.agents.len() {
-        let node = cfg.agents[i]
-        if !eligible(node, seen[i], journal, pool, at, cfg.timeout_minutes) { continue }
-        if best is .Some(k) {
-            let priority = cfg.agents[k].priority
-            if node.priority < priority || (node.priority == priority && seen[i].last_grant >= seen[k].last_grant) { continue }
-        }
-        best = .Some(i)
-    }
-    best
+    node.pools.any({ label => lower(label) == lower(pool.label) })
+        && o.fit(pool, minutes) == .Compatible
 }
 
 pub fn reserved(j: Journal, job: Candidate, snapshot: Snapshot) -> bool {
@@ -161,21 +143,114 @@ pub fn reserved(j: Journal, job: Candidate, snapshot: Snapshot) -> bool {
     false
 }
 
+/// A physical engine is a single slot, even when two enrollment profiles
+/// refer to it. Edges retain the identity that is authorized for the pool.
+@derive(Copy)
+priv struct Edge { node: u64, slot: u64, priority: u64, last_grant: u64 }
+
+priv struct Demand { pool: u64, job: Candidate }
+priv struct Placement { node: u64, demand: Demand }
+
+@derive(Copy)
+priv struct Link { parent: u64, edge: Edge }
+
+priv struct Search { demand: Demand, via: Option<Link> = .None }
+
+/// Breadth-first augmenting paths keep every older matched job in the
+/// plan. Move it only if this would otherwise leave a worker unused. All
+/// jobs in a pool have the same edges, so at most 32 pools are visited.
+priv fn place(d: Demand, choices: Vec<Vec<Edge>>, mut slots: Vec<Option<Placement>>) -> bool {
+    let visited = Vec.filled<bool>(choices.len(), false)
+    visited[d.pool] = true
+    let paths: Vec<Search> = [Search { demand: d.clone() }]
+    let i: u64 = 0
+    while i < paths.len() {
+        let pool = paths[i].demand.pool
+        for edge in choices[pool] {
+            let link = Link { parent: i, edge }
+            if slots[edge.slot] is .Some(current) {
+                let other = current.demand.pool
+                if !visited[other] {
+                    visited[other] = true
+                    paths.push(Search { demand: current.demand.clone(), via: .Some(link) })
+                }
+                continue
+            }
+            // Trace the path backwards from this idle engine. No slot is
+            // changed until the entire path to a free engine is known.
+            loop {
+                let step = paths[link.parent]
+                slots[link.edge.slot] = .Some(Placement { node: link.edge.node, demand: step.demand.clone() })
+                let .Some(prev) = step.via else { return true }
+                link = prev
+                continue
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn available_edges(cfg: ControllerConfig, seen: Vec<Seen>, journal: Journal, at: u64) -> (Vec<Vec<Edge>>, u64) {
+    let engines = Map.new<str, u64>()
+    let prefs = Vec.new<Edge>()
+    for i in 0..cfg.agents.len() {
+        let .Some(o) = seen[i].offer else { continue }
+        if !fresh(seen[i].at, at, 30) || o.availability != .Ready || !o.valid() { continue }
+        if journal.occupied(cfg.agents[i].id, o.engine.id) { continue }
+        let slot = engines.lookup(o.engine.id) ?? engines.len()
+        engines.insert(o.engine.id.clone(), slot)
+        prefs.push(Edge { node: i, slot, priority: cfg.agents[i].priority, last_grant: seen[i].last_grant })
+    }
+    prefs.sort_by(|a: Edge, b: Edge| -> std.Ordering {
+        b.priority.cmp(a.priority).then(a.last_grant.cmp(b.last_grant)).then(a.node.cmp(b.node))
+    })
+    let choices = Vec.new<Vec<Edge>>()
+    for pool in cfg.pools {
+        choices.push(prefs.filter({ e => compatible(cfg.agents[e.node], seen[e.node], pool, cfg.timeout_minutes) }))
+    }
+    (choices, engines.len())
+}
+
 pub fn choose(cfg: ControllerConfig, seen: Vec<Seen>, journal: Journal, queues: Vec<Snapshot>, index: u64, at: u64) -> Option<Candidate> {
-    let chosen: Option<Candidate> = .None
+    let waiting = Vec.new<Demand>()
     for q in queues {
         if !fresh(q.at, at, 2 * cfg.poll_seconds) { continue }
         for job in q.jobs {
-            if reserved(journal, job, q) { continue }
-            if chosen is .Some(prev) {
-                if prev.queued_at < job.queued_at || (prev.queued_at == job.queued_at && prev.job <= job.job) { continue }
-            }
-            if winner(cfg, seen, journal, job.pool, at) == .Some(index) {
-                chosen = .Some(job.clone())
+            if reserved(journal, job, q) || q.blocked.contains(job.pool.label) { continue }
+            for p in 0..cfg.pools.len() {
+                if cfg.pools[p] == job.pool {
+                    waiting.push(Demand { pool: p, job: job.clone() })
+                    break
+                }
             }
         }
     }
-    chosen
+    if waiting.is_empty() { return .None }
+    waiting.sort_by(|a: Demand, b: Demand| -> std.Ordering {
+        a.job.queued_at.cmp(b.job.queued_at).then(a.job.job.cmp(b.job.job))
+    })
+    let (choices, count) = available_edges(cfg, seen, journal, at)
+    let slots = Vec.filled<Option<Placement>>(count, .None)
+    let full = Vec.filled<bool>(choices.len(), false)
+    let assigned: u64 = 0
+    let used = Set.new<str>()
+    for d in waiting {
+        if assigned == count { break }
+        if full[d.pool] || !used.insert("${d.job.repo}#${d.job.job}") { continue }
+        if place(d, choices, mut slots) {
+            assigned += 1
+        } else {
+            // Adding more demand cannot make this pool's edges available.
+            full[d.pool] = true
+        }
+    }
+    // Only the polling agent's placement is committed. A second poll
+    // plans again against fresh availability and the durable reservations.
+    for slot in slots {
+        if slot is .Some(p) && p.node == index { return .Some(p.demand.job.clone()) }
+    }
+    .None
 }
 
 /// A retry never replays a JIT secret. Recovery requires the same daemon and

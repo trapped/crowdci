@@ -80,6 +80,11 @@ pub struct DockerInfo {
     @std.Json(rename: "Architecture") arch: str
     @std.Json(rename: "NCPU") cpus: u64
     @std.Json(rename: "MemTotal") memory: u64
+    @std.Json(rename: "MemoryLimit") limit_ram: bool = false
+    @std.Json(rename: "SwapLimit") limit_swap: bool = false
+    @std.Json(rename: "CpuCfsPeriod") cpu_period: bool = false
+    @std.Json(rename: "CpuCfsQuota") cpu_quota: bool = false
+    @std.Json(rename: "PidsLimit") limit_pids: bool = false
     @std.Json(rename: "Runtimes") runtimes: Map<str, std.json.Value> = Map.new<str, std.json.Value>()
 }
 
@@ -95,6 +100,13 @@ pub fn DockerInfo.engine(info: DockerInfo) -> Engine fails { Problem } {
     Engine { id: std.enc.hex_32(std.crypto.sha256(data.view_of())), platform }
 }
 
+/// Always allow identity checks for recovery, even when the daemon can
+/// no longer run *new* workers with the promised resource ceilings.
+pub fn DockerInfo.check_limits(info: DockerInfo) fails { Problem } {
+    ensure(info.limit_ram && info.limit_swap && info.cpu_period && info.cpu_quota && info.limit_pids,
+        "Docker must support CPU quotas, memory, swap and PID limits")?
+}
+
 pub fn docker_info() -> DockerInfo needs { Daemon } fails { Problem } {
     unpack<DockerInfo>(docker("GET", "/info")?)?
 }
@@ -102,6 +114,7 @@ pub fn docker_info() -> DockerInfo needs { Daemon } fails { Problem } {
 pub fn docker_offer(instance: str, minutes: u64, config: DockerConfig, info: DockerInfo, hw: Hardware, availability: Availability)
     -> Offer fails { Problem } {
     let engine = info.engine()?
+    info.check_limits()?
     let count: u64 = 0
     if config.nvidia {
         ensure(hw.platform == engine.platform && info.runtimes.contains("nvidia") && hw.graphics.nvidia > 0,

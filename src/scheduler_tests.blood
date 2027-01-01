@@ -109,3 +109,91 @@ test "invalid enrollment never reaches a queue scan" {
         assert !valid_label(name)
     }
 }
+
+test "a waiting GPU job can move general work onto the other free machine" {
+    let c = lab_config()
+    let accelerated = lab_pool()
+    accelerated.label = "lab-cuda"
+    accelerated.requires_hw = Requirements { accelerator: .Nvidia }
+    c.pools.push(accelerated.clone())
+    c.agents[0].pools.push("lab-cuda")
+    c.agents[0].priority = 500
+    let j = Journal { version: 1, reservations: [] }
+    let gpu = lab_offer("a")
+    gpu.hardware.platform = .Arm64
+    gpu.hardware.graphics = Graphics { nvidia: 1 }
+    gpu.capacity = .Docker { cpus: 2, memory_mb: 4096,
+        runner: Budget { cpu_millis: 1000, memory_mb: 512 }, builder: .None, nvidia: 1 }
+    let peers: Vec<Seen> = [Seen { at: 100, offer: .Some(gpu.clone()) }, lab_seen("b")]
+    let cuda = lab_job(12)
+    cuda.pool = accelerated.clone()
+    let queues: Vec<Snapshot> = [Snapshot { at: 95, jobs: [cuda.clone(), lab_job(11)] }]
+    assert choose(c, peers, j, queues, 0, 100) is .Some(x) && x.job == 12
+    assert choose(c, peers, j, queues, 1, 100) is .Some(x) && x.job == 11
+    // A second identity sharing the first engine cannot add a slot.
+    peers[1].offer = .Some(lab_offer("a"))
+    assert choose(c, peers, j, queues, 0, 100) is .Some(x) && x.job == 11
+    assert choose(c, peers, j, queues, 1, 100).is_none()
+    // An active user or blocked pool cannot win by priority.
+    peers[1] = lab_seen("b")
+    gpu.availability = .ActiveUser
+    peers[0].offer = .Some(gpu)
+    assert choose(c, peers, j, queues, 0, 100).is_none()
+    assert choose(c, peers, j, queues, 1, 100) is .Some(x) && x.job == 11
+    queues[0].blocked = ["lab-plain"]
+    assert choose(c, peers, j, queues, 1, 100).is_none()
+}
+
+fn connected(mask: u64, pool: u64, slot: u64) -> bool {
+    slot == 3 || (mask & (1u64 << (pool * 3 + slot))) != 0
+}
+
+/// Independent enumeration. Slot 3 means the job waits. Score counts
+/// placements first and then prefers the earliest feasible set of jobs.
+fn optimum(mask: u64) -> u64 {
+    let best: u64 = 0
+    for a in 0u64..4 {
+        if !connected(mask, 0, a) { continue }
+        for b in 0u64..4 {
+            if !connected(mask, 1, b) || (a == b && b != 3) { continue }
+            for c in 0u64..4 {
+                if !connected(mask, 2, c) || ((a == c || b == c) && c != 3) { continue }
+                let score: u64 = 0
+                if a != 3 { score += 12 }
+                if b != 3 { score += 10 }
+                if c != 3 { score += 9 }
+                best = std.num.max(best, score)
+            }
+        }
+    }
+    best
+}
+
+test "all 512 three-pool three-engine graphs match the exhaustive oracle" {
+    for mask in 0u64..512 {
+        let options = Vec.new<Vec<Edge>>()
+        for pool in 0u64..3 {
+            let edges = Vec.new<Edge>()
+            for slot in 0u64..3 {
+                if connected(mask, pool, slot) {
+                    edges.push(Edge { node: slot, slot, priority: 10, last_grant: 0 })
+                }
+            }
+            options.push(move edges)
+        }
+        let slots = Vec.filled<Option<Placement>>(3, .None)
+        for pool in 0u64..3 {
+            let _ = place(Demand { pool, job: lab_job(pool + 1) }, options, mut slots)
+        }
+        let selected = Set.new<u64>()
+        let score: u64 = 0
+        for slot in 0u64..3 {
+            let .Some(grant) = slots[slot] else { continue }
+            let p = grant.demand.pool
+            assert connected(mask, p, slot) && grant.node == slot
+            assert selected.insert(p) && grant.demand.job.job == p + 1
+            score += 8 + (4u64 >> p)
+        }
+        assert score == optimum(mask)
+    }
+}

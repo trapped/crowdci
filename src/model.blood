@@ -88,7 +88,12 @@ pub fn Requirements.validate(r: Requirements, p: Platform, mode: Mode) fails { P
         "gpu_count requires an accelerator")?
     ensure(r.metal_working_set_mb <= 16777216 && (r.metal_working_set_mb == 0 || r.accelerator == .Metal),
         "metal_working_set_mb requires Metal")?
+    if mode != .Native {
+        ensure(r.memory_mb <= MAX_WORKER_MB && r.cpu_millis <= MAX_WORKER_MILLIS,
+            "a Docker pool cannot require more than the maximum runner budget")?
+    }
     if p == .MacArm64 {
+        ensure(r.gpu_count <= 1, "macOS inventory only advertises the default Metal device")?
         ensure(mode == .Native && (r.accelerator is .None | .Metal | .Gpu),
             "macOS requires native execution and supports Metal GPUs")?
     } else {
@@ -130,10 +135,11 @@ pub fn Pool.can_take(p: Pool, labels: Vec<str>) -> bool {
 pub fn Pool.matches(p: Pool, labels: Vec<str>) -> bool {
     let advertised = p.labels()
     let found = false
+    let seen = Set.new<str>()
     for raw in labels {
         let l = lower(raw)
+        if !seen.insert(l.clone()) { return false }
         if l == lower(p.label) {
-            if found { return false }
             found = true
         } else if !advertised.any({ item => lower(item) == l }) {
             return false
@@ -244,14 +250,26 @@ pub fn valid_origin(s: str) -> bool {
     true
 }
 
+pub const MAX_WORKER_MB: u64 = 1048576
+pub const MAX_WORKER_MILLIS: u64 = 256000
+
+/// Credential and socket paths cannot be replaced by journal writes or
+/// cleared by cleanup. Compare case-insensitively on both supported systems.
+priv fn separate(state: str, file: str) -> bool {
+    let dir = lower(state)
+    let path = lower(file)
+    dir != path && !path.starts_with("$dir/") && !dir.starts_with("$path/")
+}
+
 pub fn Budget.validate(b: Budget) fails { Problem } {
-    ensure(b.cpu_millis >= 100 && b.cpu_millis <= 256000, "cpu_millis must be 100..256000")?
-    ensure(b.memory_mb >= 256 && b.memory_mb <= 1048576, "memory_mb must be 256..1048576")?
+    ensure(b.cpu_millis >= 100 && b.cpu_millis <= MAX_WORKER_MILLIS, "cpu_millis must be 100..256000")?
+    ensure(b.memory_mb >= 256 && b.memory_mb <= MAX_WORKER_MB, "memory_mb must be 256..1048576")?
 }
 
 pub fn AgentConfig.validate(a: AgentConfig) fails { Problem } {
     ensure(valid_path(a.state) && valid_path(a.token_file),
         "agent state and token_file must be clean absolute paths")?
+    ensure(separate(a.state, a.token_file), "keep the enrollment key outside the agent state directory")?
     ensure(valid_origin(a.controller), "controller must be an HTTPS origin or http://127.0.0.1:PORT")?
     ensure(a.poll_seconds >= 1 && a.poll_seconds <= 15, "agent poll_seconds must be 1..15")?
     ensure(a.timeout_minutes >= 1 && a.timeout_minutes <= 180, "timeout_minutes must be 1..180")?
@@ -264,6 +282,8 @@ pub fn AgentConfig.validate(a: AgentConfig) fails { Problem } {
     match a.executor {
         .Docker(d) => {
             ensure(valid_path(d.socket), "Docker socket must be an absolute path")?
+            ensure(separate(a.state, d.socket) && separate(d.socket, a.token_file),
+                "keep the Docker socket separate from credentials and state")?
             d.runner.validate()?
             if d.builder is .Some(b) { b.validate()? }
         }
@@ -274,6 +294,7 @@ pub fn AgentConfig.validate(a: AgentConfig) fails { Problem } {
 pub fn ControllerConfig.validate(c: ControllerConfig) fails { Problem } {
     ensure(valid_path(c.state) && valid_path(c.github_token_file),
         "controller state and github_token_file must be clean absolute paths")?
+    ensure(separate(c.state, c.github_token_file), "keep the GitHub credential outside the controller state directory")?
     ensure(c.port > 0, "port must be 1..65535")?
     ensure(c.poll_seconds >= 10 && c.poll_seconds <= 300, "controller poll_seconds must be 10..300")?
     ensure(c.timeout_minutes >= 1 && c.timeout_minutes <= 180, "timeout_minutes must be 1..180")?
@@ -293,10 +314,10 @@ pub fn ControllerConfig.validate(c: ControllerConfig) fails { Problem } {
     let names = Set.new<str>()
     let paths = Set.new<str>()
     let covered = Set.new<str>()
-    let _ = paths.insert(c.github_token_file.clone())
+    let _ = paths.insert(lower(c.github_token_file))
     for a in c.agents {
         ensure(valid_name(a.id) && names.insert(lower(a.id)), "invalid or duplicate agent ID")?
-        ensure(valid_path(a.token_file) && paths.insert(a.token_file.clone()), "use a distinct absolute token_file for each identity")?
+        ensure(valid_path(a.token_file) && separate(c.state, a.token_file) && paths.insert(lower(a.token_file)), "use distinct absolute token_file paths outside controller state")?
         ensure(a.priority <= 10000, "priority must be 0..10000")?
         ensure(!a.pools.is_empty(), "each agent needs at least one pool")?
         let seen = Set.new<str>()

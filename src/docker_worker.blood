@@ -88,7 +88,10 @@ priv fn container(t: Ticket, b: Budget, builder: bool, jit: str) -> Container {
 
 @derive(std.Json)
 @std.Json(rename_all: "PascalCase")
-priv struct Created { id: str }
+priv struct Created {
+    id: str
+    warnings: Option<Vec<str>> = .None
+}
 
 @derive(std.Json)
 @std.Json(rename_all: "PascalCase")
@@ -125,6 +128,11 @@ priv fn start(t: Ticket, suffix: str, data: Container) -> str needs { Daemon } f
     let r = docker("POST", path, std.json.encode(data))?
     let created = unpack<Created>(r)?
     ensure(object_id(created.id), "invalid Docker container ID")?
+    // A daemon may accept create while discarding resource limits. Do
+    // not start a container whose effective configuration is uncertain.
+    if created.warnings is .Some(warnings) {
+        ensure(warnings.is_empty(), "Docker returned a warning during worker creation")?
+    }
     let _ = docker("POST", "/containers/${created.id}/start")?
     created.id.clone()
 }
@@ -143,7 +151,9 @@ pub fn run_docker(config: DockerConfig, t: Ticket, jit: str, max_minutes: u64)
     needs { Daemon, std.sys.Clock } fails { Problem } {
     ensure(t.valid() && valid_jit(jit) && t.pool.mode != .Native, "invalid Docker assignment")?
     ensure(t.pool.requires_hw.accelerator != .Nvidia || config.nvidia, "GPU passthrough was not enabled")?
-    ensure(docker_info()?.engine()? == t.engine, "Docker daemon changed")?
+    let info = docker_info()?
+    ensure(info.engine()? == t.engine, "Docker daemon changed")?
+    info.check_limits()?
     let stop = std.sys.Clock.now() + max_minutes * 60000000000
     within_budget(t, stop)?
     let name = t.name()

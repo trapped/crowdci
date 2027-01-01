@@ -2,7 +2,7 @@
 
 CrowdCI reads one UTF-8 JSON file, at most 256 KiB. Choose either `{"role":"controller","config":{…}}` or `{"role":"agent","config":{…}}`. Unknown fields, duplicate keys, type mismatches and invalid combinations fail before services start. Use `crowdci check FILE` to validate a file offline. Use `doctor` to check external dependencies.
 
-Use absolute paths with no trailing slash, `..`, repeated slash or `.` components. State directories are private (`0700`). Use a separate directory per service on a durable local filesystem with file locking. Secret files must be single-link regular files restricted to their owner (`0600`). Keep their parent directories under administrative control. Configuration changes require restarting the corresponding service.
+Use absolute paths with no trailing slash, `..`, repeated slash or `.` components. State directories are private (`0700`). Use a separate directory per service on a durable local filesystem with file locking. Secret files must be single-link regular files restricted to their owner (`0600`). Keep credentials and the Docker socket outside the writable state directory. Keep their parent directories under administrative control. Configuration changes require restarting the corresponding service.
 
 ## Controller
 
@@ -34,7 +34,7 @@ A pool has a unique custom `label`, `platform`, `mode` and optional `requires_hw
 
 `plain` starts a disposable runner container. `docker` additionally starts a privileged Docker-in-Docker sidecar on a per-job bridge. `native` extracts the verified official runner to a fresh directory under the agent account. A Docker executor can only offer its Docker daemon's platform. Apple hardware behind a Linux VM cannot advertise Metal to a Linux job.
 
-All resource minimums default to zero. Sizes ending in `_mb` are **MiB**.
+All resource minimums default to zero. Sizes ending in `_mb` are **MiB**. A Docker pool cannot request more than the maximum supported runner budget. macOS reports its default Metal device, so a Mac pool can request at most one GPU.
 
 | `requires_hw` key | Admission test |
 | --- | --- |
@@ -91,7 +91,7 @@ Native execution requires `{"type":"native","dedicated_account":true}`. Root is 
 
 1. The agent reports hardware, current availability, a random installation ID and an executor identity. Docker IDs are hashed. Inventory omits account names, machine names, paths, serials and process lists.
 2. The controller reads queued and in-progress runs. Only same-repository push, pull request, dispatch, schedule and release events can generate work. It suppresses a pool if an observed queued job could claim its runner without the required label or trust checks.
-3. For each job, the highest-priority compatible, ready agent wins. Ties favor the least recently served agent. Each agent takes its oldest winning job. Only one reservation per identity or Docker daemon can be live at once.
+3. The controller builds a matching between waiting jobs and ready engines, oldest job first. It prefers higher priority, then the least recently served agent. It can move a tentative match to another compatible worker to fit an additional job. For example, a plain build can move to a CPU-only machine so a GPU job can run at the same time. Only the polling agent's assignment is committed. A live reservation never moves. Each identity and Docker daemon has at most one live reservation.
 4. Offers expire after 30 seconds. Queue observations expire after two scan intervals. A failed scan clears its candidates. The controller checks repository visibility and job status again immediately before requesting a one-job registration.
 5. The agent checks local capacity, pause state, identity and deadline again before starting. A job already running drains if the machine becomes busy.
 

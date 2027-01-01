@@ -42,7 +42,10 @@ pub fn private_text(path: str, limit: u64) -> str needs { std.sys.Fs } fails { P
 }
 
 pub fn read_secret(path: str, github: bool) -> std.Redacted<str> needs { std.sys.Fs } fails { Problem } {
-    let raw = private_text(path, 4096)?
+    parse_secret(private_text(path, 4096)?, github)?
+}
+
+pub fn parse_secret(raw: str, github: bool) -> std.Redacted<str> fails { Problem } {
     let s = raw.trim()
     ensure(raw == s || raw == "$s\n" || raw == "$s\r\n", "a token file must contain one token")?
     if github {
@@ -71,7 +74,11 @@ pub fn agent_keys(cfg: ControllerConfig, github: std.Redacted<str>) -> Vec<std.R
 }
 
 pub fn keygen(path: str) needs { std.sys.Fs, std.sys.Random } fails { Problem } {
-    let s = random_hex(32)?
+    create_key(path, std.Redacted.new(random_hex(32)?))?
+}
+
+pub fn create_key(path: str, key: std.Redacted<str>) needs { std.sys.Fs } fails { Problem } {
+    let s = key.expose()
     let fd = std.sys.Fs.open(path, .CreateNew) ?? fail problem("cannot create token file (refusing to overwrite)")
     defer { std.sys.Fs.close(move fd) ?? () }
     std.sys.Fs.write_all(fd, "$s\n") ?? fail problem("cannot write token")

@@ -61,9 +61,18 @@ After the agent stays under the load threshold for a minute, it can accept work.
 
 ## Grow the pool
 
-1. Give each additional device a distinct token and an allowed set of pools. Use [the controller example](examples/controller.json) and [enrollment steps](docs/operations.md#add-a-device).
-2. Choose a [plain Docker agent](examples/agent.json), [Docker builder](examples/builder.json) or [native Metal agent](examples/metal.json). The controller compares the actual executor architecture, hardware, current free resources and configured limits.
-3. Use `crowdci pause CONFIG` before maintenance. Existing jobs drain. Use `crowdci resume CONFIG` to accept work again.
+Give each device a distinct token and an allowed set of pools on the [controller](examples/controller.json). Follow the [enrollment steps](docs/operations.md#add-a-device) to transfer that key privately and set up a secure connection. With a loopback SSH forward in place, run these commands on the spare device.
+
+```sh
+dir="$HOME/.crowdci"
+crowdci join "$dir" http://127.0.0.1:8787 < device.token
+crowdci doctor "$dir/agent.json"
+crowdci run "$dir/agent.json"
+```
+
+`join` defaults to a [plain Docker agent](examples/agent.json). Use `--socket PATH` for a custom socket. To opt in to a [privileged Docker builder](examples/builder.json), add `--builder`. For [native jobs](examples/metal.json), use `--dedicated-native` from an isolated account. Each agent advertises the hardware that is actually available to its executor.
+
+The controller considers the whole queue. If a general job and a Metal job are waiting, it can send the general job to another compatible Mac and keep the only eligible GPU available for Metal. Use `crowdci pause CONFIG` before maintenance. Existing jobs drain. Use `crowdci resume CONFIG` to accept work again.
 
 GitHub assigns the final job using labels. Keep **all** code that could run on a worker trusted. Native jobs run with the service account's privileges. Docker builds explicitly enable a privileged sidecar. Read the [trust boundaries](SECURITY.md) before enabling either.
 

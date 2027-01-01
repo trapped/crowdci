@@ -1,6 +1,6 @@
 namespace crowdci
 
-pub const VERSION: str = "1.0.0"
+pub const VERSION: str = "1.1.0"
 
 pub fn say(text: str) needs { std.sys.Stdio } fails { Problem } {
     std.sys.Stdio.write_out("$text\n") ?? fail problem("cannot write output")
@@ -11,7 +11,7 @@ pub fn show_json<T: std.Json>(value: T) needs { std.sys.Stdio } fails { Problem 
 }
 
 priv fn help() -> str {
-    "CrowdCI $VERSION  ·  GitHub Actions on idle machines\n\nUsage: crowdci COMMAND [PATH]\n\n  init DIR OWNER/REPO  Create a local controller and plain Docker agent\n  hardware [DIR]   Inspect CPU, memory, disk and GPU capabilities\n  keygen FILE      Write a fresh agent token without overwriting\n  check CONFIG     Validate a controller or agent configuration\n  doctor CONFIG    Test credentials, platform and service access\n  run CONFIG       Start the configured service in the foreground\n  health CONFIG    Check the service lock and recent progress\n  status CONFIG    Show the latest local service snapshot as JSON\n  pause CONFIG     Drain current work and stop accepting new work\n  resume CONFIG    Allow new work again\n  version          Show the installed version"
+    "CrowdCI $VERSION  ·  GitHub Actions on idle machines\n\nUsage: crowdci COMMAND [ARGUMENTS]\n\n  init DIR OWNER/REPO  Create a local controller and plain Docker agent\n  join DIR ORIGIN [--socket PATH] [--builder]  Enroll a Docker agent with a key on stdin\n  join DIR ORIGIN --dedicated-native           Enroll a native agent with a key on stdin\n  hardware [DIR]   Inspect CPU, memory, disk and GPU capabilities\n  keygen FILE      Write a fresh agent token without overwriting\n  check CONFIG     Validate a controller or agent configuration\n  doctor CONFIG    Test credentials, platform and service access\n  run CONFIG       Start the configured service in the foreground\n  health CONFIG    Check the service lock and recent progress\n  status CONFIG    Show the latest local service snapshot as JSON\n  pause CONFIG     Drain current work and stop accepting new work\n  resume CONFIG    Allow new work again\n  version          Show the installed version"
 }
 
 pub fn dispatch(args: Vec<str>) -> u8 needs {
@@ -31,6 +31,11 @@ pub fn dispatch(args: Vec<str>) -> u8 needs {
     if cmd == "init" && args.len() == 3 {
         let label = initialize(args[1], args[2])?
         say("Created controller.json, agent.json and agent.token. Supply github.token (0600) privately, then run doctor. Workflow label: $label")?
+        return 0
+    }
+    if cmd == "join" {
+        join_agent(args)?
+        say("Agent enrolled. Review agent.json, then run doctor before starting the service.")?
         return 0
     }
     if cmd == "hardware" && args.len() <= 2 {

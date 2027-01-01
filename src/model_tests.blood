@@ -24,3 +24,23 @@ test "controller origin is a bare authority and never cleartext off loopback" {
         assert !valid_origin(s)
     }
 }
+
+test "unsatisfiable pool budgets and overlapping credentials cannot enter service" {
+    let c = lab_config()
+    c.pools[0].requires_hw = Requirements { cpu_millis: MAX_WORKER_MILLIS + 1 }
+    assert (try c.validate()).is_err()
+    c.pools[0].requires_hw = Requirements { memory_mb: MAX_WORKER_MB + 1 }
+    assert (try c.validate()).is_err()
+    c.pools[0] = Pool { label: "lab-plain", platform: .MacArm64, mode: .Native,
+        requires_hw: Requirements { accelerator: .Metal, gpu_count: 2 } }
+    assert (try c.validate()).is_err()
+    c = lab_config()
+    c.agents[1].token_file = "/tmp/LAB/fleet.json"
+    assert (try c.validate()).is_err()
+    c.agents[1].token_file = "/tmp/ONE.token"
+    assert (try c.validate()).is_err()
+    c = lab_config()
+    c.github_token_file = "/tmp/lab/status.json"
+    assert (try c.validate()).is_err()
+    assert !lab_pool().matches(["lab-plain", "ARM64", "arm64"])
+}

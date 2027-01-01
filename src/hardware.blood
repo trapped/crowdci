@@ -58,11 +58,12 @@ pub fn Offer.valid(o: Offer) -> bool {
         h.memory_mb < 1 || h.available_mb > h.memory_mb || h.disk_free_mb > h.disk_total_mb ||
         !h.graphics.enough(Requirements {}) { return false }
     if h.platform == .MacArm64 {
-        if h.graphics.amd != 0 || h.graphics.nvidia != 0 { return false }
+        if h.graphics.metal > 1 || h.graphics.amd != 0 || h.graphics.nvidia != 0 || h.graphics.other != 0 { return false }
     } else if h.graphics.metal != 0 { return false }
     match o.capacity {
         .Native => h.platform == o.engine.platform
         .Docker { cpus, memory_mb, runner, builder, nvidia } => {
+            if nvidia != 0 && h.platform != o.engine.platform { return false }
             if o.engine.platform == .MacArm64 || cpus == 0 || cpus > 4096 || nvidia > h.graphics.nvidia { return false }
             if (try runner.validate()).is_err() { return false }
             let m = runner.memory_mb

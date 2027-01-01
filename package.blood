@@ -1,6 +1,6 @@
 Package {
     name: "crowdci"
-    version: "1.0.0"
+    version: "1.1.0"
     entry: "crowdci.main"
     src: "src"
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]

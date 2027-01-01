@@ -1,0 +1,54 @@
+namespace crowdci
+
+/// Devices receive a single scoped key through a pipe. Never put it in a
+/// command argument, environment variable, URL, config or diagnostic.
+priv fn join_executor(args: Vec<str>) -> Executor needs { Posix } fails { Problem } {
+    if args.len() == 4 && args[3] == "--dedicated-native" {
+        ensure(Posix.uid() != 0, "use an unprivileged dedicated account for native jobs")?
+        return .Native { dedicated_account: true }
+    }
+    let socket: Option<str> = .None
+    let builder = false
+    let i: u64 = 3
+    while i < args.len() {
+        match args[i] {
+            "--builder" if !builder => builder = true
+            "--socket" if socket.is_none() && i + 1 < args.len() => {
+                i += 1
+                socket = .Some(args[i].clone())
+            }
+            _ => fail problem("invalid or duplicate join option (see crowdci help)")
+        }
+        i += 1
+    }
+    let budget = Budget { cpu_millis: 1500, memory_mb: 2048 }
+    .Docker { config: DockerConfig {
+        runner: budget, builder: if builder { .Some(budget) } else { .None },
+        socket: socket ?? "/var/run/docker.sock"
+    } }
+}
+
+pub fn join_agent(args: Vec<str>) needs { std.sys.Stdio, std.sys.Fs, http.Client, Posix } fails { Problem } {
+    ensure(args.len() >= 3, "join needs a new directory and controller origin")?
+    let dir = args[1]
+    ensure(valid_path(dir) && !exists(dir)?, "join needs a new absolute directory")?
+    let cfg = AgentConfig {
+        state: "$dir/agent-state", token_file: "$dir/agent.token", controller: args[2].clone(),
+        executor: join_executor(args)?, min_free_mb: 2048, min_disk_mb: 4096,
+        input_idle_seconds: if host_platform()? == .MacArm64 { 300 } else { 0 }
+    }
+    cfg.validate()?
+    ensure(!std.sys.Stdio.is_tty(0), "redirect or pipe a device token into join")?
+    let bytes = std.sys.Stdio.read_all_bytes(66) ?? fail problem("expected a single device key on stdin")
+    let text = bytes.to_str() ?? fail problem("device key must be text")
+    let key = parse_secret(text, false)?
+    verify_enrollment(Remote { origin: cfg.controller.clone(), key: key.clone() })?
+    // No directory or credential is created on authentication failure. Only
+    // this process can win an attempt to enroll the same path concurrently.
+    std.sys.Fs.create_dir_mode(dir, 0o700) ?? fail problem("cannot create new enrollment directory")
+    check_dir(dir)?
+    std.sys.Fs.create_dir_mode(cfg.state, 0o700) ?? fail problem("cannot create agent state")
+    create_key(cfg.token_file, key)?
+    let body = std.json.encode_pretty(Config.Agent(cfg))
+    std.sys.Fs.write_durable("$dir/agent.json", "$body\n", .Stable) ?? fail problem("cannot write agent configuration")
+}

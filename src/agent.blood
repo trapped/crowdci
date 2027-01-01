@@ -41,6 +41,11 @@ priv fn call_controller(remote: Remote, path: str, body: str) -> http.ClientResp
     res
 }
 
+pub fn verify_enrollment(remote: Remote) needs { http.Client } fails { Problem } {
+    let res = call_controller(remote, "/v1/check", "")?
+    ensure(res.status == 204, "invalid controller response")?
+}
+
 @derive(std.Json)
 priv struct Diagnosis { offer: Offer, pools: Vec<MatchReport> }
 

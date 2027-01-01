@@ -61,7 +61,7 @@ class Docker(JsonHandler):
         self.server.calls.append(("GET", path))
         if path == "/info":
             self.reply(200, dict(ID="engine-one", OSType="linux", Architecture="aarch64",
-                                 NCPU=4, MemTotal=4 * 1024**3, Runtimes={"runc": {}}))
+                                 NCPU=4, MemTotal=4 * 1024**3, Runtimes={"runc": {}}, **self.server.limits))
         elif path.startswith("/images/"):
             self.reply(200, {"Os": "linux", "Architecture": "arm64"})
         elif path.startswith("/containers/") and "-runner/" in path:
@@ -96,6 +96,7 @@ class Controller(JsonHandler):
             self.reply(404)
 
     def do_GET(self):
+        self.server.checks.append(self.path)
         self.reply(204 if self.headers.get("Authorization") == "Bearer " + self.server.token else 401)
 
 
@@ -122,8 +123,8 @@ class Acceptance(unittest.TestCase):
     def write(self):
         self.config_file.write_text(json.dumps(self.config))
 
-    def cmd(self, *args, ok=True):
-        result = subprocess.run([BIN, *args], timeout=20, capture_output=True, text=True)
+    def cmd(self, *args, ok=True, stdin=""):
+        result = subprocess.run([BIN, *args], timeout=20, capture_output=True, text=True, input=stdin)
         self.assertEqual(result.returncode == 0, ok, result.stderr)
         if hasattr(self, "token"):
             self.assertNotIn(self.token, result.stdout + result.stderr)
@@ -153,7 +154,10 @@ class Acceptance(unittest.TestCase):
                 serve(ThreadingHTTPServer(("127.0.0.1", 0), Controller)) as control:
             engine.calls = []
             engine.foreign = False
+            engine.limits = dict(CpuCfsPeriod=True, CpuCfsQuota=True, MemoryLimit=True,
+                                 SwapLimit=True, PidsLimit=True)
             control.calls = []
+            control.checks = []
             control.ack = 204
             control.fit = "compatible"
             control.token = self.token
@@ -182,6 +186,54 @@ class Acceptance(unittest.TestCase):
         self.assertEqual(cfg["pools"][0]["mode"], "plain")
         self.cmd("run", target / "controller.json", ok=False)
 
+    def test_join_only_writes_after_authentication_and_does_not_take_work(self):
+        target = self.root / "new-device"
+        with self.services() as (engine, control):
+            origin = self.config["config"]["controller"]
+            for key in ("", "word", " " + self.token, self.token * 2, self.token + "\n\n", "a" * 8192):
+                self.cmd("join", target, origin, stdin=key, ok=False)
+            for args in [("--socket",), ("--socket", "relative"), ("--socket", str(target / "agent.token")),
+                         ("--builder", "--builder"), ("--dedicated-native", "--builder"), ("--unknown",)]:
+                self.cmd("join", target, origin, *args, stdin=self.token, ok=False)
+            self.assertFalse(target.exists())
+            self.assertFalse(control.checks)
+            self.cmd("join", target, origin, stdin=secrets.token_hex(32), ok=False)
+            self.assertFalse(target.exists())
+            self.cmd("join", target, origin, "--socket", self.socket, stdin=self.token + "\n")
+            self.assertEqual(control.checks, ["/v1/check", "/v1/check"])
+            self.assertFalse(engine.calls or control.calls)
+            self.assertEqual({p.name for p in target.iterdir()}, {"agent.token", "agent.json", "agent-state"})
+            self.assertEqual((target / "agent.token").read_text().strip(), self.token)
+            self.assertEqual((target / "agent.token").stat().st_mode & 0o777, 0o600)
+            self.assertEqual((target / "agent-state").stat().st_mode & 0o777, 0o700)
+            self.assertEqual(target.stat().st_mode & 0o777, 0o700)
+            config = target / "agent.json"
+            self.assertNotIn(self.token, config.read_text())
+            settings = json.loads(config.read_text())["config"]
+            self.assertIsNone(settings["executor"]["config"].get("builder"))
+            self.assertEqual(settings["input_idle_seconds"], 300 if sys.platform == "darwin" else 0)
+            self.cmd("join", target, origin, "--builder", stdin=self.token, ok=False)
+            self.cmd("pause", config)
+            self.assertEqual(json.loads(self.cmd("doctor", config).stdout)["offer"]["availability"], "paused")
+            builder = self.root / "builder"
+            self.cmd("join", builder, origin, "--builder", "--socket", self.socket, stdin=self.token + "\r\n")
+            config = builder / "agent.json"
+            self.cmd("check", config)
+            limits = json.loads(config.read_text())["config"]["executor"]["config"]["builder"]
+            self.assertEqual(limits, {"memory_mb": 2048, "cpu_millis": 1500})
+            self.assertFalse(any(path == "/v1/poll" for path, _ in control.calls))
+
+    def test_cannot_offer_a_daemon_that_cannot_enforce_limits(self):
+        with self.services() as (engine, control):
+            for limit in list(engine.limits):
+                engine.limits[limit] = False
+                self.cmd("doctor", self.config_file, ok=False)
+                del engine.limits[limit]
+                self.cmd("doctor", self.config_file, ok=False)
+                engine.limits[limit] = True
+            self.assertFalse(control.calls)
+            self.assertTrue(all(path == "/info" for _, path in engine.calls))
+
     def test_examples_are_real_configurations(self):
         for example in (ROOT / "examples").glob("*.json"):
             self.cmd("check", example)
@@ -206,6 +258,9 @@ class Acceptance(unittest.TestCase):
                     original.replace('"role":', '"extra":1,"role":'),
                     original.replace('"role":', '"role":"agent","role":'),
                     original.replace('"role":', '"nested":"' + self.token + '","role":'),
+                    original.replace(str(self.key), str(self.state / "status.json")),
+                    original.replace(str(self.socket), str(self.key)),
+                    original.replace(str(self.socket), str(self.state / "worker.json")),
                     original.replace('"memory_mb": 2048', '"memory_mb": 0')]:
             self.config_file.write_text(bad)
             self.cmd("check", self.config_file, ok=False)
